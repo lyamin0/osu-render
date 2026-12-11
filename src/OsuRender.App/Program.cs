@@ -50,12 +50,19 @@ public static class Program
         bool smokeTest = args.Contains("--smoke", StringComparer.OrdinalIgnoreCase);
         string? screenshotPath = null;
         string? initialTab = null;
+        double? previewFrameMs = null;
+        string? previewSkin = null;
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--screenshot", StringComparison.OrdinalIgnoreCase))
                 screenshotPath = args[i + 1];
             else if (args[i].Equals("--tab", StringComparison.OrdinalIgnoreCase))
                 initialTab = args[i + 1];
+            else if (args[i].Equals("--preview-frame", StringComparison.OrdinalIgnoreCase) &&
+                     double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double pms))
+                previewFrameMs = pms;
+            else if (args[i].Equals("--skin", StringComparison.OrdinalIgnoreCase))
+                previewSkin = args[i + 1];
         }
 
         bool isHeadless = smokeTest || screenshotPath != null;
@@ -91,6 +98,8 @@ public static class Program
             LauncherApp? app = null;
             UiFonts? uiFonts = null;
             int frameCounter = 0;
+            int readyFrames = 0;
+            var startSw = System.Diagnostics.Stopwatch.StartNew();
 
             window.Load += () =>
             {
@@ -118,14 +127,16 @@ public static class Program
                 string semiboldPath = Path.Combine(fontsDir, "seguisb.ttf");
                 string boldPath = Path.Combine(fontsDir, "segoeuib.ttf");
 
-                if (File.Exists(regularPath))
-                {
-                    float regPx = MathF.Round(17f * dpiScale);
-                    float headPx = MathF.Round(20f * dpiScale);
-                    float titlePx = MathF.Round(26f * dpiScale);
+                string bodyFontPath = File.Exists(semiboldPath) ? semiboldPath : regularPath;
+                string headingFontPath = File.Exists(boldPath) ? boldPath : bodyFontPath;
 
-                    var fontCfg = new ImGuiFontConfig(regularPath, Math.Max(10, (int)regPx), io => io.Fonts.GetGlyphRangesCyrillic());
-                    imgui = new ImGuiController(gl, window, input, fontCfg, onConfigureIO: () =>
+                if (File.Exists(bodyFontPath))
+                {
+                    float regPx = MathF.Round(18f * dpiScale);
+                    float headPx = MathF.Round(21f * dpiScale);
+                    float titlePx = MathF.Round(27f * dpiScale);
+
+                    imgui = new ImGuiController(gl, window, input, imGuiFontConfig: null, onConfigureIO: () =>
                     {
                         var io = ImGui.GetIO();
                         io.Fonts.Clear();
@@ -134,17 +145,15 @@ public static class Program
                         {
                             ImFontConfig* rawCfg = ImGuiNative.ImFontConfig_ImFontConfig();
                             var cfg = new ImFontConfigPtr(rawCfg);
-                            cfg.OversampleH = 2;
-                            cfg.OversampleV = 2;
+                            cfg.OversampleH = 3;
+                            cfg.OversampleV = 1;
                             cfg.PixelSnapH = true;
+                            cfg.RasterizerMultiply = 1.15f;
+                            cfg.GlyphOffset = new System.Numerics.Vector2(0f, -MathF.Round(1f * dpiScale));
 
-                            var reg = io.Fonts.AddFontFromFileTTF(regularPath, regPx, cfg, ranges);
-                            var heading = File.Exists(semiboldPath)
-                                ? io.Fonts.AddFontFromFileTTF(semiboldPath, headPx, cfg, ranges)
-                                : reg;
-                            var title = File.Exists(boldPath)
-                                ? io.Fonts.AddFontFromFileTTF(boldPath, titlePx, cfg, ranges)
-                                : heading;
+                            var reg = io.Fonts.AddFontFromFileTTF(bodyFontPath, regPx, cfg, ranges);
+                            var heading = io.Fonts.AddFontFromFileTTF(headingFontPath, headPx, cfg, ranges);
+                            var title = io.Fonts.AddFontFromFileTTF(headingFontPath, titlePx, cfg, ranges);
 
                             ImGuiNative.ImFontConfig_destroy(rawCfg);
                             uiFonts = new UiFonts(reg, heading, title);
@@ -172,16 +181,24 @@ public static class Program
                 app.RenderFrame(dt, d => imgui.Update(d), () => imgui.Render());
                 frameCounter++;
 
+                if (app.IsLibraryReady) readyFrames++;
+
                 if (smokeTest && frameCounter >= 5)
                 {
                     window.Close();
                 }
-                else if (screenshotPath != null && frameCounter >= 35 && app.IsLibraryReady)
+                else if (screenshotPath != null && previewFrameMs.HasValue && readyFrames >= 3)
+                {
+                    if (app.RenderPreviewFrameForScreenshot(previewFrameMs.Value, previewSkin))
+                        SaveBackbufferPng(gl, window.FramebufferSize.X, window.FramebufferSize.Y, screenshotPath);
+                    window.Close();
+                }
+                else if (screenshotPath != null && !previewFrameMs.HasValue && readyFrames >= 12)
                 {
                     SaveBackbufferPng(gl, window.FramebufferSize.X, window.FramebufferSize.Y, screenshotPath);
                     window.Close();
                 }
-                else if (screenshotPath != null && frameCounter >= 180)
+                else if (screenshotPath != null && startSw.Elapsed.TotalSeconds >= 8.0)
                 {
                     SaveBackbufferPng(gl, window.FramebufferSize.X, window.FramebufferSize.Y, screenshotPath);
                     window.Close();

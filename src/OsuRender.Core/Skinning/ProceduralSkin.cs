@@ -13,14 +13,20 @@ public static class ProceduralSkin
         Ensure(skin, "hitcircle", () => MakeCircleFill(256, 256, 118, 0.85f));
         Ensure(skin, "hitcircleoverlay", () => MakeRing(256, 256, 118, 12f, new Vector4(1, 1, 1, 0.95f)));
         Ensure(skin, "approachcircle", () => MakeRing(256, 256, 118, 8f, new Vector4(1, 1, 1, 0.95f)));
-        Ensure(skin, "sliderb0", () => MakeSliderBall(128));
+        if (!skin.Textures.ContainsKey("sliderb") && !skin.Textures.ContainsKey("sliderb0"))
+            skin.Textures["sliderb0"] = new[] { MakeSliderBall(128) };
         Ensure(skin, "sliderfollowcircle", () => MakeFollowCircle(256));
         Ensure(skin, "sliderscorepoint", () => MakeDisc(32, 10, new Vector4(1, 1, 1, 0.95f)));
         Ensure(skin, "reversearrow", () => MakeArrow(128));
 
-        Ensure(skin, "cursor", () => MakeCursor(128));
-        Ensure(skin, "cursormiddle", () => MakeDisc(32, 8, new Vector4(1, 1, 1, 1)));
-        Ensure(skin, "cursortrail", () => MakeSoftGlow(64, new Vector4(0.45f, 0.85f, 1.0f, 0.7f)));
+        // Only populate procedural cursor/cursormiddle/cursortrail if the skin has NO cursor at all!
+        // Real osu! skins frequently omit cursormiddle.png intentionally.
+        if (!skin.Textures.ContainsKey("cursor"))
+        {
+            skin.Textures["cursor"] = new[] { MakeCursor(128) };
+            Ensure(skin, "cursormiddle", () => MakeDisc(32, 8, new Vector4(1, 1, 1, 1)));
+            Ensure(skin, "cursortrail", () => MakeSoftGlow(64, new Vector4(0.45f, 0.85f, 1.0f, 0.7f)));
+        }
 
         Ensure(skin, "spinner-circle", () => MakeSpinnerRing(512));
         Ensure(skin, "spinner-approachcircle", () => MakeRing(512, 512, 240, 6f, new Vector4(0.6f, 0.9f, 1f, 0.9f)));
@@ -40,13 +46,15 @@ public static class ProceduralSkin
             char ch = (char)('0' + d);
             Ensure(skin, $"{hcPrefix}-{d}", () => MakeGlyph(64, 80, ch));
             Ensure(skin, $"{scPrefix}-{d}", () => MakeGlyph(48, 64, ch));
-            Ensure(skin, $"{cbPrefix}-{d}", () => MakeGlyph(48, 64, ch));
+            if (!cbPrefix.Equals(scPrefix, StringComparison.OrdinalIgnoreCase) && !skin.Textures.ContainsKey($"{scPrefix}-{d}"))
+                Ensure(skin, $"{cbPrefix}-{d}", () => MakeGlyph(48, 64, ch));
         }
         Ensure(skin, $"{scPrefix}-dot", () => MakeGlyph(24, 64, '.'));
         Ensure(skin, $"{scPrefix}-percent", () => MakeGlyph(48, 64, '%'));
         Ensure(skin, $"{scPrefix}-x", () => MakeGlyph(40, 64, 'x'));
         Ensure(skin, $"{scPrefix}-comma", () => MakeGlyph(24, 64, ','));
-        Ensure(skin, $"{cbPrefix}-x", () => MakeGlyph(40, 64, 'x'));
+        if (!cbPrefix.Equals(scPrefix, StringComparison.OrdinalIgnoreCase) && !skin.Textures.ContainsKey($"{scPrefix}-x"))
+            Ensure(skin, $"{cbPrefix}-x", () => MakeGlyph(40, 64, 'x'));
     }
 
     private static void Ensure(SkinData skin, string key, Func<SkinImage> factory)

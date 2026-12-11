@@ -21,9 +21,9 @@ public static class UiTheme
     public static readonly Vector4 BgInputHover = Hex(0x2C344A);
     public static readonly Vector4 BorderSubtle = Hex(0x2B3246);
 
-    public static readonly Vector4 TextPrimary = Hex(0xF0F2F8);
-    public static readonly Vector4 TextSecondary = Hex(0x9BA3B8);
-    public static readonly Vector4 TextMuted = Hex(0x636C85);
+    public static readonly Vector4 TextPrimary = Hex(0xF6F8FC);
+    public static readonly Vector4 TextSecondary = Hex(0xC2CBE0);
+    public static readonly Vector4 TextMuted = Hex(0x8D97B2);
 
     public static readonly Vector4 AccentPink = Hex(0xFF5C9E);
     public static readonly Vector4 AccentPinkHover = Hex(0xFF75AE);
@@ -81,9 +81,10 @@ public static class UiTheme
         style.FrameBorderSize = 0f;
 
         style.WindowPadding = new Vector2(16, 16);
-        style.FramePadding = new Vector2(12, 7);
+        style.FramePadding = new Vector2(12, 6);
         style.ItemSpacing = new Vector2(10, 10);
         style.ItemInnerSpacing = new Vector2(8, 6);
+        style.ButtonTextAlign = new Vector2(0.5f, 0.5f);
         style.ScrollbarSize = 10f;
         style.GrabMinSize = 14f;
 
@@ -133,13 +134,35 @@ public static class UiTheme
         colors[(int)ImGuiCol.ModalWindowDimBg] = new Vector4(0.03f, 0.04f, 0.06f, 0.72f);
     }
 
+    private static bool CenteredButton(string label, Vector2 size, Vector2? align = null)
+    {
+        var style = ImGui.GetStyle();
+        float padY = style.FramePadding.Y;
+        if (size.Y > 0f)
+        {
+            float maxPadY = MathF.Max(1f, MathF.Floor((size.Y - ImGui.GetFontSize()) * 0.5f));
+            padY = MathF.Min(padY, maxPadY);
+        }
+
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(style.FramePadding.X, padY));
+        ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, align ?? new Vector2(0.5f, 0.5f));
+        bool clicked = ImGui.Button(label, size);
+        ImGui.PopStyleVar(2);
+        return clicked;
+    }
+
+    public static bool Button(string label, Vector2 size)
+    {
+        return CenteredButton(label, size);
+    }
+
     public static bool PrimaryButton(string label, Vector2 size)
     {
         ImGui.PushStyleColor(ImGuiCol.Button, AccentPink);
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, AccentPinkHover);
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, AccentPinkActive);
         ImGui.PushStyleColor(ImGuiCol.Text, Vector4.One);
-        bool clicked = ImGui.Button(label, size);
+        bool clicked = CenteredButton(label, size);
         ImGui.PopStyleColor(4);
         return clicked;
     }
@@ -152,13 +175,13 @@ public static class UiTheme
         ImGui.PushStyleColor(ImGuiCol.Text, AccentCyanHover);
         ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1f);
         ImGui.PushStyleColor(ImGuiCol.Border, AccentCyan with { W = 0.45f });
-        bool clicked = ImGui.Button(label, size);
+        bool clicked = CenteredButton(label, size);
         ImGui.PopStyleColor(5);
         ImGui.PopStyleVar();
         return clicked;
     }
 
-    public static bool ChipButton(string label, bool selected, float width = 0f, float height = 32f)
+    public static bool ChipButton(string label, bool selected, float width = 0f, float height = 34f)
     {
         if (selected)
         {
@@ -180,7 +203,7 @@ public static class UiTheme
         }
 
         float w = width > 0f ? S(width) : width;
-        bool clicked = ImGui.Button(label, new Vector2(w, S(height)));
+        bool clicked = CenteredButton(label, new Vector2(w, S(height)));
         ImGui.PopStyleColor(5);
         ImGui.PopStyleVar();
         return clicked;
@@ -189,20 +212,19 @@ public static class UiTheme
     public static bool NavItem(string label, bool active, float height = 42f)
     {
         var cursorPos = ImGui.GetCursorScreenPos();
-        float availW = ImGui.GetContentRegionAvail().X;
+        float availW = MathF.Floor(ImGui.GetContentRegionAvail().X);
         float h = S(height);
 
         ImGui.PushStyleColor(ImGuiCol.Button, active ? AccentPink with { W = 0.16f } : Vector4.Zero);
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, active ? AccentPink with { W = 0.22f } : BgCardHover);
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, AccentPink with { W = 0.30f });
         ImGui.PushStyleColor(ImGuiCol.Text, active ? TextPrimary : TextSecondary);
-        ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, new Vector2(0f, 0.5f));
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, S(14f, 7f));
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, S(14f, 6f));
         ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, S(8f));
 
-        bool clicked = ImGui.Button(label, new Vector2(availW, h));
+        bool clicked = CenteredButton(label, new Vector2(availW, h), new Vector2(0f, 0.5f));
 
-        ImGui.PopStyleVar(3);
+        ImGui.PopStyleVar(2);
         ImGui.PopStyleColor(4);
 
         if (active)
@@ -223,11 +245,63 @@ public static class UiTheme
     {
         var dl = ImGui.GetWindowDrawList();
         var pos = ImGui.GetCursorScreenPos();
+        pos = new Vector2(MathF.Floor(pos.X), MathF.Floor(pos.Y));
         var textSz = ImGui.CalcTextSize(text);
-        var pad = S(8f, 3f);
-        var size = textSz + pad * 2;
+        var pad = S(9f, 4f);
+        var size = new Vector2(MathF.Ceiling(textSz.X) + pad.X * 2f, MathF.Ceiling(textSz.Y) + pad.Y * 2f);
         dl.AddRectFilled(pos, pos + size, Col32(bg), S(5f));
-        dl.AddText(pos + pad, Col32(fg), text);
+        dl.AddText(new Vector2(pos.X + pad.X, pos.Y + pad.Y), Col32(fg), text);
+        ImGui.Dummy(size);
+    }
+
+    public static Vector4 StarRatingColor(double sr) => sr switch
+    {
+        < 2.0 => Hex(0x4FC3FF),
+        < 3.0 => Hex(0x4ADE80),
+        < 4.5 => Hex(0xFACC15),
+        < 6.0 => Hex(0xFB923C),
+        < 7.5 => Hex(0xFF5C9E),
+        _ => Hex(0xC084FC)
+    };
+
+    public static void DrawStarIcon(ImDrawListPtr dl, Vector2 center, float outerRadius, uint color)
+    {
+        float innerRadius = outerRadius * 0.44f;
+        Span<Vector2> pts = stackalloc Vector2[10];
+        for (int i = 0; i < 10; i++)
+        {
+            float angle = -MathF.PI * 0.5f + i * (MathF.PI / 5f);
+            float r = (i & 1) == 0 ? outerRadius : innerRadius;
+            pts[i] = new Vector2(center.X + MathF.Cos(angle) * r, center.Y + MathF.Sin(angle) * r);
+        }
+        // Draw 5 triangles from center to outer/inner star vertices (always convex-safe in ImGui!)
+        for (int i = 0; i < 10; i++)
+        {
+            dl.AddTriangleFilled(center, pts[i], pts[(i + 1) % 10], color);
+        }
+    }
+
+    public static void DrawStarBadge(double starRating)
+    {
+        if (starRating <= 0.0) return;
+        string text = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{starRating:0.00}");
+        var col = StarRatingColor(starRating);
+        var bg = Hex(0x0F1117, 0.84f);
+
+        var dl = ImGui.GetWindowDrawList();
+        var pos = ImGui.GetCursorScreenPos();
+        pos = new Vector2(MathF.Floor(pos.X), MathF.Floor(pos.Y));
+        var textSz = ImGui.CalcTextSize(text);
+        var pad = S(8f, 4f);
+        float starR = S(5.5f);
+        float starGap = S(5f);
+        float innerW = starR * 2f + starGap + MathF.Ceiling(textSz.X);
+        var size = new Vector2(innerW + pad.X * 2f, MathF.Ceiling(textSz.Y) + pad.Y * 2f);
+
+        dl.AddRectFilled(pos, pos + size, Col32(bg), S(5f));
+        dl.AddRect(pos, pos + size, Col32(col with { W = 0.55f }), S(5f), ImDrawFlags.None, 1f);
+        DrawStarIcon(dl, new Vector2(pos.X + pad.X + starR, MathF.Floor(pos.Y + size.Y * 0.5f)), starR, Col32(col));
+        dl.AddText(new Vector2(pos.X + pad.X + starR * 2f + starGap, pos.Y + pad.Y), Col32(col), text);
         ImGui.Dummy(size);
     }
 

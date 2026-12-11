@@ -9,7 +9,10 @@ public static class SkinLoader
     private static readonly string[] SingleElements =
     {
         "hitcircle", "hitcircleoverlay", "approachcircle",
+        "sliderstartcircle", "sliderstartcircleoverlay",
+        "sliderendcircle", "sliderendcircleoverlay",
         "sliderfollowcircle", "sliderscorepoint", "reversearrow",
+        "followpoint",
         "cursor", "cursormiddle", "cursortrail",
         "spinner-circle", "spinner-approachcircle", "spinner-background",
         "spinner-top", "spinner-middle", "spinner-middle2", "spinner-bottom",
@@ -17,12 +20,17 @@ public static class SkinLoader
         "ranking-S", "ranking-SH", "ranking-X", "ranking-XH", "ranking-A", "ranking-B", "ranking-C", "ranking-D",
         "ranking-S-small", "ranking-SH-small", "ranking-X-small", "ranking-XH-small",
         "ranking-A-small", "ranking-B-small", "ranking-C-small", "ranking-D-small",
-        "inputoverlay-key", "inputoverlay-background"
+        "inputoverlay-key", "inputoverlay-background",
+        "selection-mod-easy", "selection-mod-nofail", "selection-mod-halftime",
+        "selection-mod-hardrock", "selection-mod-suddendeath", "selection-mod-perfect",
+        "selection-mod-doubletime", "selection-mod-nightcore", "selection-mod-hidden",
+        "selection-mod-flashlight", "selection-mod-spunout"
     };
 
     private static readonly string[] AnimatedElements =
     {
-        "sliderb", "sliderfollowcircle", "hit0", "hit50", "hit100", "hit100k", "hit300", "hit300k", "hit300g",
+        "sliderb", "sliderfollowcircle", "followpoint",
+        "hit0", "hit50", "hit100", "hit100k", "hit300", "hit300k", "hit300g",
         "scorebar-colour"
     };
 
@@ -79,7 +87,16 @@ public static class SkinLoader
         // Load number/font sets (hitcircle, score, combo)
         LoadFontSet(skin, config.HitCirclePrefix, mapFiles, skinFiles, includeExtra: false);
         LoadFontSet(skin, config.ScorePrefix, mapFiles, skinFiles, includeExtra: true);
-        LoadFontSet(skin, config.ComboPrefix, mapFiles, skinFiles, includeExtra: true);
+        if (!config.ComboPrefix.Equals(config.ScorePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            LoadFontSet(skin, config.ComboPrefix, mapFiles, skinFiles, includeExtra: true);
+            // If custom ComboPrefix wasn't found in skin, fall back to ScorePrefix (osu!stable behavior)
+            if (!skin.Textures.ContainsKey($"{config.ComboPrefix}-0") && skin.Textures.ContainsKey($"{config.ScorePrefix}-0"))
+            {
+                config.ComboPrefix = config.ScorePrefix;
+                config.ComboOverlap = config.ScoreOverlap;
+            }
+        }
 
         // Fill in anything missing with clean procedural defaults
         ProceduralSkin.PopulateMissingDefaults(skin);
@@ -119,7 +136,7 @@ public static class SkinLoader
         bool tryWithoutDash = false)
     {
         var list = new List<SkinImage>();
-        for (int i = 0; i < 60; i++)
+        for (int i = 0; i < 200; i++)
         {
             string name = tryWithoutDash ? $"{baseName}{i}" : $"{baseName}-{i}";
             if (!TryLoadImage(name, mapFiles, skinFiles, out var img))
@@ -130,7 +147,7 @@ public static class SkinLoader
                     if (TryLoadImage($"{baseName}0", mapFiles, skinFiles, out var img0))
                     {
                         list.Add(img0!);
-                        for (int j = 1; j < 60; j++)
+                        for (int j = 1; j < 200; j++)
                         {
                             if (TryLoadImage($"{baseName}{j}", mapFiles, skinFiles, out var imgJ))
                                 list.Add(imgJ!);
@@ -203,14 +220,20 @@ public static class SkinLoader
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            // Top-level pngs first, also allow subfolders for skin fonts (e.g. "Fonts/default-1.png")
-            foreach (var file in Directory.EnumerateFiles(dir, "*.png", SearchOption.AllDirectories))
+            // 1. Root-level PNGs ALWAYS take precedence for bare element names (e.g. hitcircle, default-0, cursor)
+            foreach (var file in Directory.EnumerateFiles(dir, "*.png", SearchOption.TopDirectoryOnly))
             {
                 string nameWithoutExt = Path.GetFileNameWithoutExtension(file);
+                dict.TryAdd(nameWithoutExt, file);
+            }
+
+            // 2. Subfolder PNGs are ONLY indexed by their relative path (e.g. "Assets/score/score-0"),
+            // matching osu!stable so alternate folders like "Nowy folder/" or "Alt/" never hijack root sprites!
+            foreach (var file in Directory.EnumerateFiles(dir, "*.png", SearchOption.AllDirectories))
+            {
                 string rel = Path.GetRelativePath(dir, file);
                 string relNoExt = Path.ChangeExtension(rel, null).Replace('\\', '/');
                 dict.TryAdd(relNoExt, file);
-                dict.TryAdd(nameWithoutExt, file);
             }
         }
         catch
@@ -237,6 +260,8 @@ public static class SkinLoader
     private static void ParseSkinIni(string path, SkinConfig cfg)
     {
         string section = string.Empty;
+        bool hasExplicitComboPrefix = false;
+        bool hasExplicitComboOverlap = false;
         foreach (var raw in File.ReadLines(path))
         {
             string line = raw;
@@ -291,6 +316,8 @@ public static class SkinLoader
                         cfg.SliderBorder = sb;
                     else if (key.Equals("SliderTrackOverride", StringComparison.OrdinalIgnoreCase) && TryParseRgb(val, out var st))
                         cfg.SliderTrackOverride = st;
+                    else if (key.Equals("InputOverlayText", StringComparison.OrdinalIgnoreCase) && TryParseRgb(val, out var iot))
+                        cfg.InputOverlayText = iot;
                     break;
 
                 case "fonts":
@@ -304,14 +331,26 @@ public static class SkinLoader
                         case "scoreoverlap":
                             if (int.TryParse(val, out int sco)) cfg.ScoreOverlap = sco;
                             break;
-                        case "comboprefix": cfg.ComboPrefix = val.Replace('\\', '/'); break;
+                        case "comboprefix":
+                            cfg.ComboPrefix = val.Replace('\\', '/');
+                            hasExplicitComboPrefix = true;
+                            break;
                         case "combooverlap":
-                            if (int.TryParse(val, out int cbo)) cfg.ComboOverlap = cbo;
+                            if (int.TryParse(val, out int cbo))
+                            {
+                                cfg.ComboOverlap = cbo;
+                                hasExplicitComboOverlap = true;
+                            }
                             break;
                     }
                     break;
             }
         }
+
+        if (!hasExplicitComboPrefix)
+            cfg.ComboPrefix = cfg.ScorePrefix;
+        if (!hasExplicitComboOverlap && !hasExplicitComboPrefix)
+            cfg.ComboOverlap = cfg.ScoreOverlap;
     }
 
     private static bool TryParseRgb(string val, out RgbColor color)

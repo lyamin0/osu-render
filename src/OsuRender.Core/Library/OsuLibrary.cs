@@ -21,7 +21,8 @@ public sealed record ReplayEntry(
     double Accuracy,
     DateTime Timestamp,
     string BeatmapTitle,
-    string? BeatmapPath);
+    string? BeatmapPath,
+    double StarRating = 0.0);
 
 public sealed class OsuLibrary
 {
@@ -413,9 +414,11 @@ public sealed class OsuLibrary
 
                 string title = Path.GetFileNameWithoutExtension(file);
                 string? mapPath = null;
+                double starRating = 0.0;
                 if (index.TryGetValue(r.BeatmapMd5, out var entry))
                 {
                     title = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
+                    starRating = entry.GetStarRating(r.Mods);
                     string candidate = Path.Combine(songsDir, entry.FolderName, entry.OsuFilename);
                     if (File.Exists(candidate))
                         mapPath = candidate;
@@ -435,7 +438,8 @@ public sealed class OsuLibrary
                     r.Accuracy,
                     r.Timestamp,
                     title,
-                    mapPath));
+                    mapPath,
+                    starRating));
             }
             catch { }
         }

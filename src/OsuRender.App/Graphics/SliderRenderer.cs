@@ -96,18 +96,18 @@ public sealed class SliderRenderer : IDisposable
             if (r <= 0.0005) discard;
             float dist = 1.0 - r; // 0 = center, 1 = outer edge
 
-            const float outerAA = 0.03;
-            const float borderStart = 0.855;
-            const float borderAA = 0.025;
+            // Screen-space derivative anti-aliasing: 1px crisp edges at every resolution (720p..4K)
+            float aa = clamp(fwidth(dist) * 1.15, 0.006, 0.025);
+            const float borderStart = 0.885;
 
-            float edgeAlpha = 1.0 - smoothstep(1.0 - outerAA, 1.0, dist);
-            float borderMix = smoothstep(borderStart - borderAA, borderStart + borderAA, dist);
+            float edgeAlpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
+            float borderMix = smoothstep(borderStart - aa, borderStart + aa, dist);
 
-            // osu! gradient from darker center to slightly lighter near border
+            // Authentic osu!stable SliderStyle 2 gradient (darker outer track, subtle lighter center)
             float innerT = clamp(dist / borderStart, 0.0, 1.0);
-            vec3 innerCol = mix(uTrackColor.rgb * 0.55, uTrackColor.rgb * 1.02, innerT);
+            vec3 innerCol = mix(uTrackColor.rgb * 0.78, uTrackColor.rgb * 0.42, innerT * innerT);
             vec4 body = vec4(innerCol, 0.72);
-            vec4 border = vec4(uBorderColor.rgb, 0.96);
+            vec4 border = vec4(uBorderColor.rgb, 0.98);
 
             vec4 col = mix(body, border, borderMix);
             col.a *= edgeAlpha * uAlpha;
@@ -280,8 +280,8 @@ public sealed class SliderRenderer : IDisposable
         outVerts.Clear();
         if (points.Count == 0) return;
 
-        // Visual slider body radius matches osu! circle outer border (~radius * 0.96)
-        float r = radius * 0.96f;
+        // Exact osu!stable visual slider radius matching 128px hitcircle overlay outer border
+        float r = radius * 0.97f;
 
         if (points.Count == 1)
         {

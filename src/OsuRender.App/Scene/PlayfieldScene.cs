@@ -103,13 +103,16 @@ public sealed class PlayfieldScene : IDisposable
 
         _batch.Begin(pfProj);
 
-        // 3. Draw hit objects back-to-front
+        // 3. Draw follow points behind hit objects
+        DrawFollowPoints(beatmapTimeMs);
+
+        // 4. Draw hit objects back-to-front
         DrawHitObjects(beatmapTimeMs, pfProj, targetFbo, width, height);
 
-        // 4. Draw judgement hit bursts (300/100/50/0)
+        // 5. Draw judgement hit bursts (300/100/50/0)
         DrawJudgements(beatmapTimeMs);
 
-        // 5. Draw cursor trail + cursor
+        // 6. Draw cursor trail + cursor
         DrawCursor(beatmapTimeMs);
 
         _batch.Flush();
@@ -210,6 +213,68 @@ public sealed class PlayfieldScene : IDisposable
         }
     }
 
+    private void DrawFollowPoints(double timeMs)
+    {
+        var objects = _map!.HitObjects;
+        var diff = _diff!;
+        var skin = _skin!;
+        var fpFrames = skin.GetFrames("followpoint");
+        if (fpFrames == null || fpFrames.Length == 0) return;
+
+        double preempt = Math.Min(diff.PreemptMs, 800.0);
+        int startIdx = Math.Max(1, LowerBoundTime(objects, timeMs - 500.0) - 8);
+
+        for (int i = startIdx; i < objects.Count; i++)
+        {
+            var curr = objects[i];
+            if (curr.Time - preempt > timeMs) break;
+            if (curr.ComboNumber <= 1 || curr is Spinner) continue;
+
+            var prev = objects[i - 1];
+            if (prev is Spinner) continue;
+            if (timeMs > curr.Time + 50.0) continue;
+
+            Vector2 p0 = prev is Slider ps
+                ? ps.PositionAtTime(ps.EndTime, diff.StackOffset)
+                : prev.StackedPosition(diff.StackOffset);
+            Vector2 p1 = curr.StackedPosition(diff.StackOffset);
+
+            Vector2 delta = p1 - p0;
+            float dist = delta.Length();
+            if (dist < 64f) continue;
+
+            float rot = MathF.Atan2(delta.Y, delta.X);
+            double duration = Math.Max(1.0, curr.Time - prev.EndTime);
+
+            const float spacing = 32f;
+            for (float d = spacing * 1.5f; d < dist - spacing * 1.5f; d += spacing)
+            {
+                float frac = d / dist;
+                double fadeInTime = prev.EndTime + frac * duration - preempt;
+                double fadeOutTime = prev.EndTime + frac * duration;
+                if (timeMs < fadeInTime || timeMs > fadeOutTime + 120.0) continue;
+
+                float alpha;
+                if (timeMs < fadeInTime + 160.0)
+                    alpha = (float)Math.Clamp((timeMs - fadeInTime) / 160.0, 0.0, 1.0);
+                else if (timeMs > fadeOutTime)
+                    alpha = 1f - (float)Math.Clamp((timeMs - fadeOutTime) / 120.0, 0.0, 1.0);
+                else
+                    alpha = 1f;
+
+                if (alpha <= 0.01f) continue;
+
+                var tex = skin.GetAnimated("followpoint", timeMs - fadeInTime, loop: true) ?? fpFrames[0];
+                if (tex.Width <= 2 && tex.Height <= 2) continue;
+
+                Vector2 pos = p0 + delta * frac;
+                float w = tex.LogicalWidth * 0.625f;
+                float h = tex.LogicalHeight * 0.625f;
+                _batch.Draw(tex, pos, new Vector2(w, h), new Vector4(1, 1, 1, alpha * 0.85f), rot);
+            }
+        }
+    }
+
     private void DrawHitCircle(
         HitCircle circle, double timeMs, double preempt, double fadeIn,
         float radius, float diameter, Vector4 comboCol, bool hidden)
@@ -217,6 +282,7 @@ public sealed class PlayfieldScene : IDisposable
         Vector2 pos = circle.StackedPosition(_diff!.StackOffset);
         float alpha = ComputeAppearAlpha(circle.Time, timeMs, preempt, fadeIn);
         float scale = 1f;
+        float numAlpha = 1f;
 
         if (_sim!.ObjectJudgements.TryGetValue(circle, out var j))
         {
@@ -227,14 +293,17 @@ public sealed class PlayfieldScene : IDisposable
                 {
                     if (post > 160.0) return;
                     alpha *= (float)(1.0 - post / 160.0);
+                    numAlpha = alpha;
                     pos.Y += (float)(post * 0.15);
                 }
                 else
                 {
-                    if (post > 220.0) return;
-                    float t = (float)(post / 220.0);
+                    if (post > 200.0) return;
+                    float t = (float)(post / 200.0);
                     alpha *= 1f - t;
-                    scale = 1f + 0.35f * t;
+                    // Combo number vanishes immediately on hit (matching osu!stable & insta-fade skins)
+                    numAlpha = 0f;
+                    scale = 1f + 0.40f * t;
                 }
             }
         }
@@ -256,7 +325,7 @@ public sealed class PlayfieldScene : IDisposable
         // Shake if clicked early
         pos.X += GetShakeOffset(circle, timeMs);
 
-        DrawCircleSprites(pos, diameter * scale, comboCol, alpha, circle.ComboNumber);
+        DrawCircleSprites(pos, diameter * scale, comboCol, alpha, circle.ComboNumber, isSliderHead: false, numberAlpha: alpha * numAlpha);
 
         // Approach circle
         if (!hidden && timeMs <= circle.Time && (!_sim.ObjectJudgements.TryGetValue(circle, out var j2) || timeMs < j2.Time))
@@ -265,46 +334,73 @@ public sealed class PlayfieldScene : IDisposable
         }
     }
 
-    private void DrawCircleSprites(Vector2 pos, float diameter, Vector4 comboCol, float alpha, int comboNumber)
+    private void DrawCircleSprites(
+        Vector2 pos,
+        float diameter,
+        Vector4 comboCol,
+        float alpha,
+        int comboNumber,
+        bool isSliderHead = false,
+        float? numberAlpha = null)
     {
         var skin = _skin!;
-        var hitcircle = skin.Get("hitcircle");
-        var overlay = skin.Get("hitcircleoverlay");
+        var hitcircle = (isSliderHead ? skin.Get("sliderstartcircle") : null) ?? skin.Get("hitcircle");
+        var overlay = (isSliderHead ? skin.Get("sliderstartcircleoverlay") : null) ?? skin.Get("hitcircleoverlay");
 
-        // osu! skin circle textures usually include transparent padding around the 128px (or 256px @2x) circle
-        // Standard sizing: diameter * (tex.LogicalWidth / 118f)
-        if (hitcircle != null)
+        // Exact osu!stable / danser sprite scaling: 128px logical canvas = circle diameter
+        float objScale = (diameter / 128f) * 1.00041f;
+
+        if (hitcircle != null && (hitcircle.Width > 2 || hitcircle.Height > 2))
         {
-            float size = diameter * (hitcircle.LogicalWidth / 118f);
-            _batch.Draw(hitcircle, pos, new Vector2(size), comboCol with { W = alpha });
+            _batch.Draw(
+                hitcircle,
+                pos,
+                new Vector2(hitcircle.LogicalWidth * objScale, hitcircle.LogicalHeight * objScale),
+                comboCol with { W = alpha });
         }
 
         bool overlayAbove = skin.Data.Config.HitCircleOverlayAboveNumber;
-        if (!overlayAbove && overlay != null)
+        if (!overlayAbove && overlay != null && (overlay.Width > 2 || overlay.Height > 2))
         {
-            float size = diameter * (overlay.LogicalWidth / 118f);
-            _batch.Draw(overlay, pos, new Vector2(size), new Vector4(1, 1, 1, alpha));
+            _batch.Draw(
+                overlay,
+                pos,
+                new Vector2(overlay.LogicalWidth * objScale, overlay.LogicalHeight * objScale),
+                new Vector4(1, 1, 1, alpha));
         }
 
-        float numScale = (diameter / 118f) * 0.9f;
-        skin.DrawCenteredNumber(_batch, skin.Data.Config.HitCirclePrefix, skin.Data.Config.HitCircleOverlap,
-            comboNumber, pos, numScale, new Vector4(1, 1, 1, alpha));
-
-        if (overlayAbove && overlay != null)
+        float nAlpha = numberAlpha ?? alpha;
+        if (nAlpha > 0.005f)
         {
-            float size = diameter * (overlay.LogicalWidth / 118f);
-            _batch.Draw(overlay, pos, new Vector2(size), new Vector4(1, 1, 1, alpha));
+            // Exact osu!stable hitcircle number scale: 0.8 * objScale (makes 160px insta-fade digits = 128px diameter!)
+            float numScale = objScale * 0.8f;
+            skin.DrawCenteredNumber(_batch, skin.Data.Config.HitCirclePrefix, skin.Data.Config.HitCircleOverlap,
+                comboNumber, pos, numScale, new Vector4(1, 1, 1, nAlpha));
+        }
+
+        if (overlayAbove && overlay != null && (overlay.Width > 2 || overlay.Height > 2))
+        {
+            _batch.Draw(
+                overlay,
+                pos,
+                new Vector2(overlay.LogicalWidth * objScale, overlay.LogicalHeight * objScale),
+                new Vector4(1, 1, 1, alpha));
         }
     }
 
     private void DrawApproachCircle(double objTime, double timeMs, double preempt, Vector2 pos, float diameter, Vector4 comboCol, float alpha)
     {
         var app = _skin!.Get("approachcircle");
-        if (app == null) return;
+        if (app == null || (app.Width <= 2 && app.Height <= 2)) return;
         float progress = (float)Math.Clamp((objTime - timeMs) / preempt, 0.0, 1.0);
-        float appScale = 1f + 2.5f * progress;
-        float size = diameter * appScale * (app.LogicalWidth / 118f);
-        _batch.Draw(app, pos, new Vector2(size), comboCol with { W = alpha * 0.9f });
+        // Exact osu!stable approach circle: 4.0x down to 1.0x
+        float appScale = 1f + 3f * progress;
+        float objScale = (diameter / 128f) * 1.00041f;
+        _batch.Draw(
+            app,
+            pos,
+            new Vector2(app.LogicalWidth * objScale * appScale, app.LogicalHeight * objScale * appScale),
+            comboCol with { W = alpha * 0.9f });
     }
 
     private void DrawSliderObject(
@@ -348,36 +444,40 @@ public sealed class PlayfieldScene : IDisposable
                 pfProj, targetFbo, width, height, trackCol, borderCol, bodyAlpha);
         }
 
+        float objScale = (diameter / 128f) * 1.00041f;
+
         // Draw ticks (only during active slider spans before they are hit)
         var tickTex = _skin!.Get("sliderscorepoint");
-        if (tickTex != null && timeMs <= slider.EndTime)
+        if (tickTex != null && (tickTex.Width > 2 || tickTex.Height > 2) && timeMs <= slider.EndTime)
         {
             Vector2 stackOff = new(slider.StackHeight * _diff!.StackOffset);
             foreach (var tick in slider.Ticks)
             {
                 if (timeMs > tick.Time) continue;
-                // Show ticks only for current/upcoming span
                 double spanStart = slider.Time + tick.SpanIndex * slider.SpanDuration;
                 if (timeMs < spanStart - preempt * 0.5) continue;
                 float tickAppear = (float)Math.Clamp((timeMs - (slider.Time - preempt * 0.6)) / 150.0, 0.0, 1.0);
-                float tickSz = radius * 0.35f;
-                _batch.Draw(tickTex, tick.Position + stackOff, new Vector2(tickSz), new Vector4(1, 1, 1, bodyAlpha * tickAppear));
+                _batch.Draw(
+                    tickTex,
+                    tick.Position + stackOff,
+                    new Vector2(tickTex.LogicalWidth * objScale, tickTex.LogicalHeight * objScale),
+                    new Vector4(1, 1, 1, bodyAlpha * tickAppear));
             }
         }
 
         // Draw reverse arrows at repeats
         var arrowTex = _skin.Get("reversearrow");
-        if (arrowTex != null && slider.Repeats > 1 && timeMs < slider.EndTime)
+        if (arrowTex != null && (arrowTex.Width > 2 || arrowTex.Height > 2) && slider.Repeats > 1 && timeMs < slider.EndTime)
         {
             double beatLen = slider.UninheritedTimingPoint?.BeatLength ?? 500.0;
             float beatPulse = 1f + 0.14f * (float)Math.Abs(Math.Sin(timeMs / Math.Max(100.0, beatLen) * Math.PI));
             Vector2 stackOff = new(slider.StackHeight * _diff!.StackOffset);
+            float arrowCap = MathF.Min(arrowTex.LogicalWidth, 128f) / MathF.Max(1f, arrowTex.LogicalWidth);
 
             for (int r = 1; r < slider.Repeats; r++)
             {
                 double repTime = slider.Time + r * slider.SpanDuration;
                 if (timeMs > repTime) continue;
-                // Only show the next upcoming repeat at each end
                 if (r > 1 && timeMs < slider.Time + (r - 2) * slider.SpanDuration) continue;
 
                 bool atEnd = (r & 1) == 1;
@@ -385,33 +485,54 @@ public sealed class PlayfieldScene : IDisposable
                 Vector2 prevPt = (atEnd ? slider.Path.PositionAt(0.97) : slider.Path.PositionAt(0.03)) + stackOff;
                 Vector2 tangent = prevPt - pt;
                 float rot = tangent.LengthSquared() > 1e-4f ? MathF.Atan2(tangent.Y, tangent.X) : 0f;
-                float sz = radius * 1.15f * beatPulse;
-                _batch.Draw(arrowTex, pt, new Vector2(sz), new Vector4(1, 1, 1, bodyAlpha), rot);
+                float w = arrowTex.LogicalWidth * arrowCap * objScale * beatPulse;
+                float h = arrowTex.LogicalHeight * arrowCap * objScale * beatPulse;
+                _batch.Draw(arrowTex, pt, new Vector2(w, h), new Vector4(1, 1, 1, bodyAlpha), rot);
             }
         }
 
-        // Slider head circle (visible before slider start, or fade-out after start)
-        if (timeMs <= slider.Time + 200.0)
+        // Slider head circle (disappears cleanly with pop on click/start)
+        double headHitTime = slider.Time;
+        if (_sim!.Events.Count > 0)
+        {
+            // Check if slider head was hit slightly earlier
+            foreach (var ev in _sim.Events)
+            {
+                if (ReferenceEquals(ev.HitObject, slider) && ev.Kind == JudgementKind.SliderHead)
+                {
+                    headHitTime = ev.Time;
+                    break;
+                }
+            }
+        }
+
+        if (timeMs <= headHitTime + 180.0)
         {
             float headAlpha = alpha;
+            float headScale = 1f;
+            float headNumAlpha = 1f;
+
             if (hidden && timeMs >= slider.Time - preempt * 0.4)
             {
                 double fadeStart = slider.Time - preempt * 0.4;
                 double fadeEnd = slider.Time - preempt * 0.1;
                 headAlpha *= 1f - (float)Math.Clamp((timeMs - fadeStart) / Math.Max(1.0, fadeEnd - fadeStart), 0.0, 1.0);
             }
-            if (timeMs > slider.Time)
+            if (timeMs > headHitTime)
             {
-                headAlpha *= 1f - (float)Math.Clamp((timeMs - slider.Time) / 180.0, 0.0, 1.0);
+                float t = (float)Math.Clamp((timeMs - headHitTime) / 160.0, 0.0, 1.0);
+                headAlpha *= 1f - t;
+                headScale = 1f + 0.35f * t;
+                headNumAlpha = 0f;
             }
             if (headAlpha > 0.005f)
             {
                 Vector2 headPos = slider.StackedPosition(_diff!.StackOffset);
-                DrawCircleSprites(headPos, diameter, comboCol, headAlpha, slider.ComboNumber);
+                DrawCircleSprites(headPos, diameter * headScale, comboCol, headAlpha, slider.ComboNumber, isSliderHead: true, numberAlpha: headAlpha * headNumAlpha);
             }
         }
 
-        if (!hidden && timeMs <= slider.Time)
+        if (!hidden && timeMs <= Math.Min(slider.Time, headHitTime))
         {
             DrawApproachCircle(slider.Time, timeMs, preempt, slider.StackedPosition(_diff!.StackOffset), diameter, comboCol, alpha);
         }
@@ -425,18 +546,28 @@ public sealed class PlayfieldScene : IDisposable
             float rot = dir.LengthSquared() > 1e-4f ? MathF.Atan2(dir.Y, dir.X) : 0f;
 
             var ballTex = _skin.GetAnimated("sliderb", timeMs - slider.Time) ?? _skin.Get("sliderb0");
-            if (ballTex != null)
+            if (ballTex != null && (ballTex.Width > 2 || ballTex.Height > 2))
             {
                 Vector4 ballTint = _skin.Data.Config.AllowSliderBallTint ? comboCol with { W = alpha } : new Vector4(1, 1, 1, alpha);
-                _batch.Draw(ballTex, ballPos, new Vector2(diameter * 0.98f), ballTint, rot);
+                _batch.Draw(
+                    ballTex,
+                    ballPos,
+                    new Vector2(ballTex.LogicalWidth * objScale, ballTex.LogicalHeight * objScale),
+                    ballTint,
+                    rot);
             }
 
             bool isTracked = IsSliderTrackedAt(slider, timeMs);
             var followTex = _skin.GetAnimated("sliderfollowcircle", timeMs - slider.Time) ?? _skin.Get("sliderfollowcircle");
-            if (followTex != null && isTracked)
+            if (followTex != null && (followTex.Width > 4 || followTex.Height > 4) && isTracked)
             {
-                float followDiam = diameter * 2.25f;
-                _batch.Draw(followTex, ballPos, new Vector2(followDiam), new Vector4(1, 1, 1, alpha * 0.92f));
+                float followIn = (float)Math.Clamp((timeMs - slider.Time) / 100.0, 0.0, 1.0);
+                float followAnim = 0.65f + 0.35f * followIn;
+                _batch.Draw(
+                    followTex,
+                    ballPos,
+                    new Vector2(followTex.LogicalWidth * objScale * followAnim, followTex.LogicalHeight * objScale * followAnim),
+                    new Vector4(1, 1, 1, alpha * followIn));
             }
         }
     }
@@ -518,10 +649,12 @@ public sealed class PlayfieldScene : IDisposable
             if (tex.Width <= 4 && tex.Height <= 4) continue; // hidden procedural 300
 
             float t = (float)(age / displayDuration);
-            float pop = age < 70.0 ? 0.85f + 0.3f * (float)(age / 70.0) : 1.15f - 0.15f * MathF.Min(1f, (float)((age - 70.0) / 100.0));
+            float pop = age < 70.0 ? 0.85f + 0.30f * (float)(age / 70.0) : 1.15f - 0.15f * MathF.Min(1f, (float)((age - 70.0) / 100.0));
             float alpha = t > 0.6f ? 1f - (t - 0.6f) / 0.4f : 1f;
 
-            float scale = (_diff!.CircleRadius / 36f) * 0.55f * pop;
+            // Exact osu!stable judgement sprite scale (1 logical skin px = 0.625 osu!playfield px)
+            const float screenToPlayfield = 0.625f;
+            float scale = screenToPlayfield * 0.78f * pop;
             Vector2 pos = ev.Position;
             if (ev.Result == HitResult.Miss)
                 pos.Y += t * 18f;
@@ -535,41 +668,76 @@ public sealed class PlayfieldScene : IDisposable
         var frames = _replay!.Frames;
         if (frames.Count == 0) return;
 
+        // Exact osu!stable logical skin pixel -> osu!playfield pixel ratio (384 / (768 * 0.8) = 0.625)
+        const float screenToPlayfield = 0.625f;
         var (pos, keys) = SampleReplayAt(frames, timeMs);
-        float cSize = 38f * _settings.CursorSize;
+        float cScale = screenToPlayfield * _settings.CursorSize;
         bool anyHeld = (keys & (ReplayKeys.M1 | ReplayKeys.M2 | ReplayKeys.K1 | ReplayKeys.K2)) != 0;
-        float expand = (_skin!.Data.Config.CursorExpand && anyHeld) ? 1.28f : 1.0f;
+        float expand = (_skin!.Data.Config.CursorExpand && anyHeld) ? 1.30f : 1.0f;
 
-        // Cursor trail
+        // Smooth distance-based cursor trail using the skin's authentic cursortrail sprite
         var trailTex = _skin.Get("cursortrail");
-        if (trailTex != null && _settings.CursorTrailLength > 0.01f)
+        if (trailTex != null && (trailTex.Width > 2 || trailTex.Height > 2) && _settings.CursorTrailLength > 0.01f)
         {
-            double trailSpanMs = 180.0 * _settings.CursorTrailLength;
-            const int steps = 22;
-            for (int s = steps; s >= 1; s--)
+            double trailSpanMs = 145.0 * _settings.CursorTrailLength;
+            const int timeSamples = 48;
+            float baseW = trailTex.LogicalWidth * cScale;
+            float baseH = trailTex.LogicalHeight * cScale;
+            bool hasMiddle = _skin.Get("cursormiddle") is { Width: > 2 };
+            float spacing = MathF.Max(2.5f, MathF.Min(baseW, baseH) * 0.16f);
+
+            // Walk backward in time and emit densely spaced points along fast cursor movements
+            var points = new List<(Vector2 P, float Frac)>(128);
+            Vector2 prevPos = pos;
+            for (int s = 1; s <= timeSamples; s++)
             {
-                double dt = (s / (double)steps) * trailSpanMs;
-                var (tPos, _) = SampleReplayAt(frames, timeMs - dt);
-                float frac = 1f - (float)(s / (double)(steps + 1));
-                float a = frac * frac * 0.55f;
-                float sz = cSize * (0.45f + 0.45f * frac);
-                _batch.Draw(trailTex, tPos, new Vector2(sz), new Vector4(1, 1, 1, a), additive: true);
+                double dt = (s / (double)timeSamples) * trailSpanMs;
+                var (curPos, _) = SampleReplayAt(frames, timeMs - dt);
+                float frac0 = 1f - (float)((s - 1) / (double)(timeSamples + 1));
+                float frac1 = 1f - (float)(s / (double)(timeSamples + 1));
+                float dist = Vector2.Distance(prevPos, curPos);
+                int subSteps = Math.Clamp((int)MathF.Ceiling(dist / spacing), 1, 12);
+                for (int k = 1; k <= subSteps; k++)
+                {
+                    float u = k / (float)subSteps;
+                    points.Add((Vector2.Lerp(prevPos, curPos, u), frac0 + (frac1 - frac0) * u));
+                    if (points.Count >= 180) break;
+                }
+                prevPos = curPos;
+                if (points.Count >= 180) break;
+            }
+
+            // Draw oldest to newest
+            for (int i = points.Count - 1; i >= 0; i--)
+            {
+                var (tPos, frac) = points[i];
+                float a = hasMiddle ? frac * 0.85f : frac * frac * 0.38f;
+                float sizeMul = hasMiddle ? 1.0f : (0.78f + 0.22f * frac);
+                _batch.Draw(trailTex, tPos, new Vector2(baseW * sizeMul, baseH * sizeMul), new Vector4(1, 1, 1, a), additive: false);
             }
         }
 
         var cursorTex = _skin.Get("cursor");
-        if (cursorTex != null)
+        if (cursorTex != null && (cursorTex.Width > 2 || cursorTex.Height > 2))
         {
             float rot = _skin.Data.Config.CursorRotate ? (float)(timeMs * 0.0012) : 0f;
-            float sz = cSize * expand * (cursorTex.LogicalWidth / 64f);
-            _batch.Draw(cursorTex, pos, new Vector2(sz), Vector4.One, rot);
+            _batch.Draw(
+                cursorTex,
+                pos,
+                new Vector2(cursorTex.LogicalWidth * cScale * expand, cursorTex.LogicalHeight * cScale * expand),
+                Vector4.One,
+                rot);
         }
 
+        // Only draw cursormiddle when the skin actually has one
         var midTex = _skin.Get("cursormiddle");
-        if (midTex != null)
+        if (midTex != null && (midTex.Width > 2 || midTex.Height > 2))
         {
-            float sz = cSize * 0.35f * (midTex.LogicalWidth / 16f);
-            _batch.Draw(midTex, pos, new Vector2(sz), Vector4.One);
+            _batch.Draw(
+                midTex,
+                pos,
+                new Vector2(midTex.LogicalWidth * cScale, midTex.LogicalHeight * cScale),
+                Vector4.One);
         }
     }
 

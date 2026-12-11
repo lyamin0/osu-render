@@ -85,8 +85,10 @@ public sealed class SkinResources : IDisposable
             var tex = ResolveGlyph(prefix, text[i]);
             if (tex == null) continue;
             glyphs.Add(tex);
-            totalW += tex.LogicalWidth * scale;
-            if (i > 0) totalW -= overlap * scale;
+            float w = tex.LogicalWidth * scale;
+            // Prevent extreme negative/positive overlap from collapsing glyphs like '%' or '.' completely
+            float effOverlap = (i > 0) ? Math.Min(overlap * scale, w * 0.85f) : 0f;
+            totalW += w - effOverlap;
         }
 
         if (glyphs.Count == 0) return;
@@ -100,7 +102,9 @@ public sealed class SkinResources : IDisposable
             float w = g.LogicalWidth * scale;
             float h = g.LogicalHeight * scale;
             batch.Draw(g, new Vector2(x + w * 0.5f, anchor.Y), new Vector2(w, h), color);
-            x += w - overlap * scale;
+            float nextW = (i + 1 < glyphs.Count) ? glyphs[i + 1].LogicalWidth * scale : w;
+            float effOverlap = Math.Min(overlap * scale, Math.Min(w, nextW) * 0.85f);
+            x += w - effOverlap;
         }
     }
 
@@ -114,7 +118,10 @@ public sealed class SkinResources : IDisposable
             ',' => "comma",
             _ => ch.ToString()
         };
-        return Get($"{prefix}-{suffix}") ?? Get($"default-{suffix}") ?? Get($"score-{suffix}");
+        return Get($"{prefix}-{suffix}")
+            ?? Get($"{Data.Config.ScorePrefix}-{suffix}")
+            ?? Get($"default-{suffix}")
+            ?? Get($"score-{suffix}");
     }
 
     public void Dispose()

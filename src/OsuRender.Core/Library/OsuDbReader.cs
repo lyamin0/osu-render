@@ -1,4 +1,5 @@
 using System.Text;
+using OsuRender.Core.Beatmaps;
 using OsuRender.Core.Replays;
 
 namespace OsuRender.Core.Library;
@@ -14,7 +15,26 @@ public sealed record OsuDbBeatmapEntry(
     string FolderName,
     byte Mode,
     int BeatmapId,
-    int BeatmapSetId);
+    int BeatmapSetId,
+    IReadOnlyDictionary<int, double>? StarRatings = null)
+{
+    public double GetStarRating(Mods mods)
+    {
+        if (StarRatings == null || StarRatings.Count == 0) return 0.0;
+
+        // osu!.db caches std SR keyed by difficulty-affecting mods (EZ=2, HR=16, DT=64, HT=256)
+        Mods normalized = mods;
+        if (normalized.HasFlag(Mods.Nightcore))
+            normalized = (normalized & ~Mods.Nightcore) | Mods.DoubleTime;
+
+        int key = (int)(normalized & (Mods.Easy | Mods.HardRock | Mods.DoubleTime | Mods.HalfTime));
+        if (StarRatings.TryGetValue(key, out double sr) && sr > 0.0)
+            return sr;
+        if (StarRatings.TryGetValue(0, out double nm) && nm > 0.0)
+            return nm;
+        return 0.0;
+    }
+}
 
 public static class OsuDbReader
 {
@@ -68,10 +88,12 @@ public static class OsuDbReader
 
             br.ReadDouble(); // SliderVelocity
 
+            Dictionary<int, double>? stdStars = null;
             if (version >= 20140609)
             {
                 // 4 star rating dictionaries (std, taiko, ctb, mania)
-                for (int m = 0; m < 4; m++)
+                stdStars = ReadStarRatingDict(br, version);
+                for (int m = 1; m < 4; m++)
                     SkipStarRatingDict(br, version);
             }
 
@@ -117,11 +139,29 @@ public static class OsuDbReader
             {
                 result[md5] = new OsuDbBeatmapEntry(
                     artist, title, creator, difficulty, audioFilename,
-                    md5, osuFilename, folderName, mode, beatmapId, beatmapSetId);
+                    md5, osuFilename, folderName, mode, beatmapId, beatmapSetId, stdStars);
             }
         }
 
         return result;
+    }
+
+    private static Dictionary<int, double>? ReadStarRatingDict(BinaryReader br, int version)
+    {
+        int count = br.ReadInt32();
+        if (count <= 0) return null;
+        var dict = new Dictionary<int, double>(count);
+        for (int i = 0; i < count; i++)
+        {
+            br.ReadByte(); // 0x08 (int key marker)
+            int modsKey = br.ReadInt32();
+            byte valMarker = br.ReadByte();
+            double sr = (version >= 20250107 || valMarker == 0x0C)
+                ? br.ReadSingle()
+                : br.ReadDouble();
+            dict[modsKey] = sr;
+        }
+        return dict;
     }
 
     private static void SkipStarRatingDict(BinaryReader br, int version)

@@ -152,6 +152,24 @@ public sealed class SpriteBatch : IDisposable
         Draw(WhiteTexture, topLeft + size * 0.5f, size, color, 0f, additive);
     }
 
+    public void DrawSubRect(GlTexture tex, Vector2 topLeft, Vector2 size, Vector2 uv0, Vector2 uv1, Vector4 color, bool additive = false)
+    {
+        if (color.W <= 0.001f || size.X <= 0f || size.Y <= 0f) return;
+
+        if (_quadCount >= MaxQuads || (_quadCount > 0 && (_currentTexture != tex.Handle || _currentAdditive != additive)))
+            Flush();
+
+        _currentTexture = tex.Handle;
+        _currentAdditive = additive;
+
+        int v = _quadCount * 4;
+        _vertices[v] = new Vertex { Pos = topLeft, Uv = new Vector2(uv0.X, uv0.Y), Color = color };
+        _vertices[v + 1] = new Vertex { Pos = new Vector2(topLeft.X + size.X, topLeft.Y), Uv = new Vector2(uv1.X, uv0.Y), Color = color };
+        _vertices[v + 2] = new Vertex { Pos = topLeft + size, Uv = new Vector2(uv1.X, uv1.Y), Color = color };
+        _vertices[v + 3] = new Vertex { Pos = new Vector2(topLeft.X, topLeft.Y + size.Y), Uv = new Vector2(uv0.X, uv1.Y), Color = color };
+        _quadCount++;
+    }
+
     private static Vector2 Rotate(float x, float y, float c, float s) => new(x * c - y * s, x * s + y * c);
 
     public unsafe void Flush()

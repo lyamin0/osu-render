@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for OsuRender
 #define MyAppName "OsuRender"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Andrey Lyamin"
 #define MyAppURL "https://github.com/lyamin0/osu-render"
 #define MyAppExeName "OsuRender.exe"

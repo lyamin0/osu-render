@@ -27,6 +27,7 @@ public sealed class HudRenderer
         if (!settings.ShowHud) return;
 
         float uiScale = height / 1080f;
+        float osuScale = height / 768f; // Standard osu!stable skin HUD logical height = 768
 
         // Find current timeline state via binary search on sim.Timeline
         TimelineSample state = GetStateAtTime(sim, beatmapTimeMs);
@@ -35,55 +36,102 @@ public sealed class HudRenderer
         if (settings.ShowScore)
         {
             string scoreStr = state.Score.ToString("D8");
-            float scoreScale = 0.95f * uiScale;
+            float scoreScale = 0.96f * osuScale;
             skin.DrawScoreString(batch, skin.Data.Config.ScorePrefix, skin.Data.Config.ScoreOverlap,
-                scoreStr, new Vector2(width - 24f * uiScale, 36f * uiScale), scoreScale, Vector4.One, alignRight: true);
+                scoreStr, new Vector2(width - 14f * osuScale, 24f * osuScale), scoreScale, Vector4.One, alignRight: true);
         }
 
         if (settings.ShowAccuracy)
         {
             string accStr = $"{state.Accuracy:0.00}%";
-            float accScale = 0.58f * uiScale;
+            float accScale = 0.60f * osuScale;
             skin.DrawScoreString(batch, skin.Data.Config.ScorePrefix, skin.Data.Config.ScoreOverlap,
-                accStr, new Vector2(width - 24f * uiScale, 86f * uiScale), accScale, Vector4.One, alignRight: true);
+                accStr, new Vector2(width - 14f * osuScale, 58f * osuScale), accScale, Vector4.One, alignRight: true);
         }
 
         if (settings.ShowMods)
         {
             var modIcons = replay.Mods.ToModIcons();
-            float mx = width - 32f * uiScale;
-            float my = 128f * uiScale;
+            float mx = width - 26f * osuScale;
+            float my = 96f * osuScale;
             foreach (var m in modIcons.AsEnumerable().Reverse())
             {
-                float bw = 46f * uiScale, bh = 26f * uiScale;
-                batch.DrawRect(new Vector2(mx - bw, my - bh * 0.5f), new Vector2(bw, bh), new Vector4(0.12f, 0.14f, 0.2f, 0.8f));
-                text.DrawText(batch, m, new Vector2(mx - bw * 0.5f, my), 15f * uiScale, new Vector4(0.92f, 0.95f, 1f, 1f), centerX: true, bold: true);
-                mx -= (bw + 6f * uiScale);
+                var modTex = ResolveModTexture(skin, m);
+                if (modTex != null && (modTex.Width > 4 || modTex.Height > 4))
+                {
+                    float mw = modTex.LogicalWidth * 0.65f * osuScale;
+                    float mh = modTex.LogicalHeight * 0.65f * osuScale;
+                    batch.Draw(modTex, new Vector2(mx - mw * 0.5f, my), new Vector2(mw, mh), Vector4.One);
+                    mx -= mw + 4f * osuScale;
+                }
+                else
+                {
+                    float bw = 46f * uiScale, bh = 26f * uiScale;
+                    batch.DrawRect(new Vector2(mx - bw, my - bh * 0.5f), new Vector2(bw, bh), new Vector4(0.12f, 0.14f, 0.2f, 0.8f));
+                    text.DrawText(batch, m, new Vector2(mx - bw * 0.5f, my), 15f * uiScale, new Vector4(0.92f, 0.95f, 1f, 1f), centerX: true, bold: true);
+                    mx -= bw + 6f * uiScale;
+                }
             }
         }
 
-        // 2. Top-left: HP Bar + Player / Beatmap info
+        // 2. Top-left: HP Bar (real skin scorebar-bg + scorebar-colour if present) + Player / Beatmap info
+        float scorebarBottomY = 24f * uiScale;
         if (settings.ShowHpBar)
         {
-            float barW = 340f * uiScale;
-            float barH = 14f * uiScale;
-            float bx = 22f * uiScale;
-            float by = 22f * uiScale;
+            var sbBg = skin.Get("scorebar-bg");
+            var sbCol = skin.GetAnimated("scorebar-colour", beatmapTimeMs, loop: true) ?? skin.Get("scorebar-colour");
+            if (sbBg != null && sbCol != null && (sbBg.Width > 4 || sbBg.Height > 4) && (sbCol.Width > 4 || sbCol.Height > 4))
+            {
+                float bgW = sbBg.LogicalWidth * osuScale;
+                float bgH = sbBg.LogicalHeight * osuScale;
+                scorebarBottomY = MathF.Max(bgH + 10f * uiScale, 86f * uiScale);
+                batch.DrawSubRect(sbBg, Vector2.Zero, new Vector2(bgW, bgH), Vector2.Zero, Vector2.One, Vector4.One);
 
-            batch.DrawRect(new Vector2(bx, by), new Vector2(barW, barH), new Vector4(0.1f, 0.1f, 0.13f, 0.8f));
-            float fillW = barW * (float)Math.Clamp(state.Hp, 0.0, 1.0);
-            Vector4 hpCol = state.Hp > 0.5
-                ? new Vector4(0.35f, 0.9f, 0.6f, 0.95f)
-                : state.Hp > 0.25
-                    ? new Vector4(0.98f, 0.78f, 0.25f, 0.95f)
-                    : new Vector4(0.98f, 0.3f, 0.3f, 0.95f);
-            batch.DrawRect(new Vector2(bx + 2f * uiScale, by + 2f * uiScale),
-                new Vector2(Math.Max(0f, fillW - 4f * uiScale), Math.Max(1f, barH - 4f * uiScale)), hpCol);
+                float hp = (float)Math.Clamp(state.Hp, 0.0, 1.0);
+                if (hp > 0.002f)
+                {
+                    // osu!stable scorebar-colour anchor offset: (3, 10) for skin v2+
+                    Vector2 colPos = new(3f * osuScale, 10f * osuScale);
+                    float fullW = sbCol.LogicalWidth * osuScale;
+                    float colH = sbCol.LogicalHeight * osuScale;
+                    batch.DrawSubRect(sbCol, colPos, new Vector2(fullW * hp, colH), Vector2.Zero, new Vector2(hp, 1f), Vector4.One);
+
+                    var ki = state.Hp < 0.2 ? skin.Get("scorebar-kidanger2") ?? skin.Get("scorebar-ki")
+                           : state.Hp < 0.5 ? skin.Get("scorebar-kidanger") ?? skin.Get("scorebar-ki")
+                           : skin.Get("scorebar-ki");
+                    if (ki != null && (ki.Width > 4 || ki.Height > 4))
+                    {
+                        batch.Draw(
+                            ki,
+                            new Vector2(colPos.X + fullW * hp, colPos.Y + colH * 0.5f),
+                            new Vector2(ki.LogicalWidth * osuScale, ki.LogicalHeight * osuScale),
+                            Vector4.One);
+                    }
+                }
+            }
+            else
+            {
+                float barW = 340f * uiScale;
+                float barH = 14f * uiScale;
+                float bx = 22f * uiScale;
+                float by = 22f * uiScale;
+                scorebarBottomY = 50f * uiScale;
+
+                batch.DrawRect(new Vector2(bx, by), new Vector2(barW, barH), new Vector4(0.1f, 0.1f, 0.13f, 0.8f));
+                float fillW = barW * (float)Math.Clamp(state.Hp, 0.0, 1.0);
+                Vector4 hpCol = state.Hp > 0.5
+                    ? new Vector4(0.35f, 0.9f, 0.6f, 0.95f)
+                    : state.Hp > 0.25
+                        ? new Vector4(0.98f, 0.78f, 0.25f, 0.95f)
+                        : new Vector4(0.98f, 0.3f, 0.3f, 0.95f);
+                batch.DrawRect(new Vector2(bx + 2f * uiScale, by + 2f * uiScale),
+                    new Vector2(Math.Max(0f, fillW - 4f * uiScale), Math.Max(1f, barH - 4f * uiScale)), hpCol);
+            }
         }
 
         if (settings.ShowPlayerName)
         {
-            float py = settings.ShowHpBar ? 50f * uiScale : 24f * uiScale;
+            float py = scorebarBottomY;
             text.DrawText(batch, $"{replay.PlayerName}", new Vector2(22f * uiScale, py), 22f * uiScale, Vector4.One, bold: true);
             text.DrawText(batch, map.DisplayTitle, new Vector2(22f * uiScale, py + 24f * uiScale), 15f * uiScale, new Vector4(0.8f, 0.85f, 0.92f, 0.88f));
         }
@@ -92,9 +140,9 @@ public sealed class HudRenderer
         if (settings.ShowCombo && state.Combo > 0)
         {
             string comboStr = $"{state.Combo}x";
-            float comboScale = 1.05f * uiScale;
+            float comboScale = 1.20f * osuScale;
             skin.DrawScoreString(batch, skin.Data.Config.ComboPrefix, skin.Data.Config.ComboOverlap,
-                comboStr, new Vector2(28f * uiScale, height - 56f * uiScale), comboScale, Vector4.One);
+                comboStr, new Vector2(18f * osuScale, height - 38f * osuScale), comboScale, Vector4.One);
         }
 
         // 4. Bottom-center: Hit Error Meter
@@ -103,10 +151,10 @@ public sealed class HudRenderer
             DrawHitErrorMeter(batch, sim, beatmapTimeMs, width, height, uiScale);
         }
 
-        // 5. Right side: Key Overlay (K1, K2, M1, M2 + counts)
+        // 5. Right side: Key Overlay (K1, K2, M1, M2 + counts using skin sprites if available)
         if (settings.ShowKeyOverlay)
         {
-            DrawKeyOverlay(batch, text, replay, beatmapTimeMs, width, height, uiScale);
+            DrawKeyOverlay(batch, skin, text, replay, beatmapTimeMs, width, height, uiScale, osuScale);
         }
 
         // 6. Live PP
@@ -178,14 +226,32 @@ public sealed class HudRenderer
         }
     }
 
+    private static GlTexture? ResolveModTexture(SkinResources skin, string modShort) => modShort switch
+    {
+        "HD" => skin.Get("selection-mod-hidden"),
+        "HR" => skin.Get("selection-mod-hardrock"),
+        "DT" => skin.Get("selection-mod-doubletime"),
+        "NC" => skin.Get("selection-mod-nightcore") ?? skin.Get("selection-mod-doubletime"),
+        "EZ" => skin.Get("selection-mod-easy"),
+        "HT" => skin.Get("selection-mod-halftime"),
+        "NF" => skin.Get("selection-mod-nofail"),
+        "FL" => skin.Get("selection-mod-flashlight"),
+        "SD" => skin.Get("selection-mod-suddendeath"),
+        "PF" => skin.Get("selection-mod-perfect"),
+        "SO" => skin.Get("selection-mod-spunout"),
+        _ => null
+    };
+
     private static void DrawKeyOverlay(
         SpriteBatch batch,
+        SkinResources skin,
         GlTextRenderer text,
         Replay replay,
         double timeMs,
         int width,
         int height,
-        float uiScale)
+        float uiScale,
+        float osuScale)
     {
         // Count presses up to timeMs
         int k1Count = 0, k2Count = 0, m1Count = 0, m2Count = 0;
@@ -213,11 +279,49 @@ public sealed class HudRenderer
 
         var keys = new[]
         {
-            ("K1", k1Count, k1Down, new Vector4(0.35f, 0.8f, 1f, 1f)),
-            ("K2", k2Count, k2Down, new Vector4(0.35f, 0.8f, 1f, 1f)),
+            ("K1", k1Count, k1Down, new Vector4(0.95f, 0.85f, 0.45f, 1f)),
+            ("K2", k2Count, k2Down, new Vector4(0.95f, 0.85f, 0.45f, 1f)),
             ("M1", m1Count, m1Down, new Vector4(0.95f, 0.55f, 0.85f, 1f)),
             ("M2", m2Count, m2Down, new Vector4(0.95f, 0.55f, 0.85f, 1f))
         };
+
+        var keyTex = skin.Get("inputoverlay-key");
+        var bgTex = skin.Get("inputoverlay-background");
+        bool useSkinKeys = keyTex != null && (keyTex.Width > 4 || keyTex.Height > 4);
+
+        if (useSkinKeys)
+        {
+            // Exact osu!stable inputoverlay geometry:
+            // inputoverlay-background is anchored at top-left = (width, height/2 - 64*s) and rotated +90 deg CW:
+            // original +X runs downward from topY, original +Y runs leftward from right edge.
+            float topY = height * 0.5f - 64f * osuScale;
+            float slotStep = 47f * osuScale;
+            float cx = width - 24f * osuScale;
+
+            if (bgTex != null && (bgTex.Width > 4 || bgTex.Height > 4))
+            {
+                float bgW = bgTex.LogicalWidth * osuScale;
+                float bgH = bgTex.LogicalHeight * osuScale;
+                batch.Draw(bgTex, new Vector2(width - bgH * 0.5f, topY + bgW * 0.5f), new Vector2(bgW, bgH), Vector4.One, MathF.PI * 0.5f);
+            }
+
+            float keyW = keyTex!.LogicalWidth * osuScale;
+            float keyH = keyTex.LogicalHeight * osuScale;
+            Vector4 textCol = skin.Data.Config.InputOverlayText?.ToVector4(1f) ?? Vector4.One;
+
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var (label, count, down, activeCol) = keys[i];
+                float cy = topY + 24f * osuScale + i * slotStep;
+                float pressScale = down ? 0.82f : 1.0f;
+                Vector4 tint = down ? activeCol : Vector4.One;
+                batch.Draw(keyTex, new Vector2(cx, cy), new Vector2(keyW * pressScale, keyH * pressScale), tint);
+
+                string display = count > 0 ? count.ToString() : label;
+                text.DrawText(batch, display, new Vector2(cx, cy), 14f * uiScale * pressScale, textCol, centerX: true, bold: true, shadow: false);
+            }
+            return;
+        }
 
         float boxSize = 46f * uiScale;
         float gap = 6f * uiScale;
@@ -228,7 +332,6 @@ public sealed class HudRenderer
         {
             var bg = down ? activeCol with { W = 0.85f } : new Vector4(0.08f, 0.1f, 0.14f, 0.72f);
             batch.DrawRect(new Vector2(x, y), new Vector2(boxSize, boxSize), bg);
-            // Subtle border
             var border = down ? Vector4.One : new Vector4(1, 1, 1, 0.35f);
             batch.DrawRect(new Vector2(x, y), new Vector2(boxSize, 1.5f), border);
             batch.DrawRect(new Vector2(x, y + boxSize - 1.5f), new Vector2(boxSize, 1.5f), border);

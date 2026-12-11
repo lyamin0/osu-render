@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
 using System.Windows.Forms;
 using ImGuiNET;
@@ -11,6 +12,7 @@ using OsuRender.App.Preview;
 using OsuRender.App.Scene;
 using OsuRender.Core.Audio;
 using OsuRender.Core.Beatmaps;
+using OsuRender.Core.Difficulty;
 using OsuRender.Core.Library;
 using OsuRender.Core.Replays;
 using OsuRender.Core.Settings;
@@ -79,6 +81,7 @@ public sealed class LauncherApp : IDisposable
     private Replay? _selectedReplay;
     private string? _selectedReplayBeatmapPath;
     private string _selectedReplayTitle = string.Empty;
+    private double _selectedReplayStars;
     private int _selectedReplayIndex = -1;
 
     // Preview thumbnail of the currently selected beatmap's background
@@ -289,8 +292,6 @@ public sealed class LauncherApp : IDisposable
             return lib;
         }).ContinueWith(t =>
         {
-            _libraryLoading = false;
-            _libraryLoaded = true;
             if (t.IsCompletedSuccessfully)
             {
                 _library = t.Result;
@@ -312,6 +313,8 @@ public sealed class LauncherApp : IDisposable
             {
                 _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.ErrLibraryLoad;
             }
+            _libraryLoading = false;
+            _libraryLoaded = true;
         });
     }
 
@@ -375,8 +378,11 @@ public sealed class LauncherApp : IDisposable
         _selectedReplay = ReplayParser.ParseFile(entry.FilePath);
         _selectedReplayTitle = entry.BeatmapTitle;
         _selectedReplayBeatmapPath = entry.BeatmapPath;
+        _selectedReplayStars = entry.StarRating;
         if (_selectedReplayBeatmapPath == null)
             ResolveSelectedReplayBeatmap();
+        else if (_selectedReplayStars <= 0.0)
+            QueueStarRatingCalc(_selectedReplayBeatmapPath, _selectedReplay.Mods);
         QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
         UpdateDefaultOutputName();
     }
@@ -385,24 +391,49 @@ public sealed class LauncherApp : IDisposable
     {
         if (_selectedReplay == null) return;
         string md5 = _selectedReplay.BeatmapMd5;
+        _selectedReplayStars = 0.0;
 
         if (_droppedBeatmapsByMd5.TryGetValue(md5, out var dropped))
         {
             _selectedReplayBeatmapPath = dropped;
             var m = BeatmapParser.ParseFile(dropped);
             _selectedReplayTitle = m.DisplayTitle;
+            QueueStarRatingCalc(dropped, _selectedReplay.Mods);
         }
         else
         {
             string? libPath = _library.FindBeatmapFileByMd5(md5);
             _selectedReplayBeatmapPath = libPath;
             if (libPath != null && _library.BeatmapIndex.TryGetValue(md5, out var entry))
+            {
                 _selectedReplayTitle = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
+                _selectedReplayStars = entry.GetStarRating(_selectedReplay.Mods);
+                if (_selectedReplayStars <= 0.0)
+                    QueueStarRatingCalc(libPath, _selectedReplay.Mods);
+            }
             else
                 _selectedReplayTitle = L10n.BeatmapNotFoundMd5(md5);
         }
         QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
         UpdateDefaultOutputName();
+    }
+
+    private void QueueStarRatingCalc(string mapPath, Mods mods)
+    {
+        if (string.IsNullOrEmpty(mapPath) || !File.Exists(mapPath)) return;
+        string capturedPath = mapPath;
+        Task.Run(() =>
+        {
+            try
+            {
+                var map = BeatmapParser.ParseFile(capturedPath);
+                DifficultyMods.PrepareBeatmapForMods(map, mods);
+                double sr = OsuDifficultyCalculator.Calculate(map, mods).StarRating;
+                if (_selectedReplayBeatmapPath == capturedPath)
+                    _selectedReplayStars = sr;
+            }
+            catch { }
+        });
     }
 
     private void QueueCardBackgroundLoad(string? mapPath)
@@ -625,17 +656,17 @@ public sealed class LauncherApp : IDisposable
         if (!_downloadingUpdate)
         {
             float availW = ImGui.GetContentRegionAvail().X;
-            float btnUpdateW = UiTheme.S(118f);
-            float btnNotesW = UiTheme.S(108f);
-            float btnDismissW = UiTheme.S(32f);
-            float btnH = UiTheme.S(30f);
+            float btnUpdateW = UiTheme.S(122f);
+            float btnNotesW = UiTheme.S(112f);
+            float btnDismissW = UiTheme.S(34f);
+            float btnH = UiTheme.S(32f);
             float spacing = ImGui.GetStyle().ItemSpacing.X;
             float rightControlsW = btnUpdateW + btnNotesW + btnDismissW + spacing * 2f;
 
             ImGui.AlignTextToFramePadding();
             UiTheme.Text(UiTheme.AccentCyanHover, L10n.UpdateAvailable(update.VersionTag));
 
-            float nextX = MathF.Max(ImGui.GetCursorPosX(), availW - rightControlsW + ImGui.GetStyle().WindowPadding.X);
+            float nextX = MathF.Floor(MathF.Max(ImGui.GetCursorPosX(), availW - rightControlsW + ImGui.GetStyle().WindowPadding.X));
             ImGui.SameLine();
             if (ImGui.GetCursorPosX() < nextX)
                 ImGui.SetCursorPosX(nextX);
@@ -654,7 +685,7 @@ public sealed class LauncherApp : IDisposable
             }
 
             ImGui.SameLine();
-            if (ImGui.Button("×##DismissUpdate", new Vector2(btnDismissW, btnH)))
+            if (UiTheme.Button("×##DismissUpdate", new Vector2(btnDismissW, btnH)))
                 _updateDismissed = true;
 
             if (!string.IsNullOrEmpty(_updateError))
@@ -675,11 +706,11 @@ public sealed class LauncherApp : IDisposable
                 : L10n.UpdateDownloadingIndeterminate(update.VersionTag, dlMb);
 
             float cancelW = UiTheme.S(96f);
-            float barH = UiTheme.S(26f);
-            float barW = MathF.Max(UiTheme.S(160f), ImGui.GetContentRegionAvail().X - cancelW - ImGui.GetStyle().ItemSpacing.X);
+            float barH = UiTheme.S(30f);
+            float barW = MathF.Floor(MathF.Max(UiTheme.S(160f), ImGui.GetContentRegionAvail().X - cancelW - ImGui.GetStyle().ItemSpacing.X));
             ImGui.ProgressBar(frac, new Vector2(barW, barH), overlay);
             ImGui.SameLine();
-            if (ImGui.Button($"{L10n.BtnCancel}##CancelUpdate", new Vector2(cancelW, barH)))
+            if (UiTheme.Button($"{L10n.BtnCancel}##CancelUpdate", new Vector2(cancelW, barH)))
                 _updateCts?.Cancel();
         }
 
@@ -723,10 +754,10 @@ public sealed class LauncherApp : IDisposable
             _activeSection = NavSection.Visuals;
 
         // Bottom block inside sidebar: preset card + version/updates + EN/RU toggle
-        float summaryH = UiTheme.S(172f);
-        float bottomControlsH = UiTheme.S(76f);
+        float summaryH = UiTheme.S(182f);
+        float bottomControlsH = UiTheme.S(84f);
         float bottomBlockH = summaryH + bottomControlsH;
-        float bottomY = MathF.Max(ImGui.GetCursorPosY() + UiTheme.S(14f), totalH - bottomBlockH - UiTheme.S(16f));
+        float bottomY = MathF.Floor(MathF.Max(ImGui.GetCursorPosY() + UiTheme.S(14f), totalH - bottomBlockH - UiTheme.S(16f)));
         ImGui.SetCursorPosY(bottomY);
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.BgCard);
@@ -737,7 +768,7 @@ public sealed class LauncherApp : IDisposable
         UiTheme.Text(UiTheme.AccentCyan, $"{L10n.CodecShort(_settings.Codec)} · CQ {_settings.Quality}");
         UiTheme.Text(UiTheme.TextSecondary, L10n.PresetBgAudio(_settings.BackgroundDim * 100f, _settings.MusicVolume * 100f, _settings.HitsoundVolume * 100f));
         ImGui.Spacing();
-        if (ImGui.Button($"{L10n.BtnSaveDefaultShort}##SidebarSaveDef", new Vector2(-1, UiTheme.S(28f))))
+        if (UiTheme.Button($"{L10n.BtnSaveDefaultShort}##SidebarSaveDef", new Vector2(-1, UiTheme.S(32f))))
         {
             SaveAllAsDefaults();
         }
@@ -747,29 +778,30 @@ public sealed class LauncherApp : IDisposable
         ImGui.Spacing();
 
         // Version + Check updates row
-        float availW = ImGui.GetContentRegionAvail().X;
+        float availW = MathF.Floor(ImGui.GetContentRegionAvail().X);
         ImGui.AlignTextToFramePadding();
         UiTheme.Text(UiTheme.TextMuted, $"v{Program.CurrentVersion}");
         ImGui.SameLine();
-        float checkW = MathF.Max(UiTheme.S(110f), availW - UiTheme.S(56f));
+        float checkW = MathF.Floor(MathF.Max(UiTheme.S(116f), availW - UiTheme.S(54f)));
         float curX = ImGui.GetCursorPosX();
-        float targetX = ImGui.GetStyle().WindowPadding.X + availW - checkW;
+        float targetX = MathF.Floor(ImGui.GetStyle().WindowPadding.X + availW - checkW);
         if (targetX > curX) ImGui.SetCursorPosX(targetX);
 
         ImGui.BeginDisabled(_checkingUpdates || _downloadingUpdate);
         string checkLabel = _checkingUpdates ? L10n.BtnCheckingUpdates : L10n.BtnCheckUpdates;
-        if (ImGui.Button($"{checkLabel}##CheckUpdates", new Vector2(checkW, UiTheme.S(26f))))
+        if (UiTheme.Button($"{checkLabel}##CheckUpdates", new Vector2(checkW, UiTheme.S(30f))))
             StartUpdateCheck(manual: true);
         ImGui.EndDisabled();
 
         // Compact EN | RU toggle row
         float langGap = UiTheme.S(6f);
-        float langBtnW = (availW - langGap) * 0.5f;
+        float langBtnW = MathF.Floor((availW - langGap) * 0.5f);
+        float langBtnRightW = MathF.Floor(availW - langGap - langBtnW);
         bool isRu = L10n.IsRussian;
-        if (UiTheme.ChipButton("EN##LangEn", !isRu, width: langBtnW / UiTheme.Scale, height: 26f))
+        if (UiTheme.ChipButton("EN##LangEn", !isRu, width: langBtnW / UiTheme.Scale, height: 30f))
             SwitchLanguage("en");
         ImGui.SameLine(0f, langGap);
-        if (UiTheme.ChipButton("RU##LangRu", isRu, width: langBtnW / UiTheme.Scale, height: 26f))
+        if (UiTheme.ChipButton("RU##LangRu", isRu, width: langBtnRightW / UiTheme.Scale, height: 30f))
             SwitchLanguage("ru");
     }
 
@@ -859,8 +891,8 @@ public sealed class LauncherApp : IDisposable
         ImGui.Spacing();
 
         // Two-column area: Left replay list, Right detail card with beatmap cover
-        float remainH = MathF.Max(UiTheme.S(240f), ImGui.GetContentRegionAvail().Y);
-        float leftW = ImGui.GetContentRegionAvail().X * 0.58f;
+        float remainH = MathF.Floor(MathF.Max(UiTheme.S(240f), ImGui.GetContentRegionAvail().Y));
+        float leftW = MathF.Floor(ImGui.GetContentRegionAvail().X * 0.58f);
 
         // Left: Search + Replay List card
         UiTheme.BeginCard("##ReplayListCard", new Vector2(leftW, remainH), padding: 14f);
@@ -925,26 +957,44 @@ public sealed class LauncherApp : IDisposable
 
                 // Title (clipped cleanly)
                 string modsStr = r.Mods.ToShortString();
-                string accStr = $"{r.Accuracy:0.00}%";
+                string accStr = string.Create(CultureInfo.InvariantCulture, $"{r.Accuracy:0.00}%");
                 var accSz = ImGui.CalcTextSize(accStr);
                 var modSz = ImGui.CalcTextSize(modsStr);
                 float badgeW = modSz.X + UiTheme.S(14f);
 
-                // Right-aligned acc + mod pill
-                float rightX = rowPos.X + rowW - UiTheme.S(10f);
-                dl.AddText(new Vector2(rightX - accSz.X, rowPos.Y + UiTheme.S(8f)), UiTheme.Col32(UiTheme.TextPrimary), accStr);
+                // Right-aligned acc + star rating pill + mod pill
+                float rightX = MathF.Floor(rowPos.X + rowW - UiTheme.S(10f));
+                dl.AddText(new Vector2(MathF.Floor(rightX - accSz.X), MathF.Floor(rowPos.Y + UiTheme.S(6f))), UiTheme.Col32(UiTheme.TextPrimary), accStr);
 
                 Vector4 modCol = modsStr == "NM" ? UiTheme.TextMuted : UiTheme.AccentCyan;
-                var modRectMin = new Vector2(rightX - badgeW, rowPos.Y + UiTheme.S(26f));
-                var modRectMax = new Vector2(rightX, rowPos.Y + UiTheme.S(43f));
+                float modPillH = MathF.Ceiling(modSz.Y) + UiTheme.S(2f);
+                var modRectMin = new Vector2(MathF.Floor(rightX - badgeW), MathF.Floor(rowPos.Y + rowH - modPillH - UiTheme.S(5f)));
+                var modRectMax = new Vector2(rightX, modRectMin.Y + modPillH);
                 dl.AddRectFilled(modRectMin, modRectMax, UiTheme.Col32(modCol with { W = 0.18f }), UiTheme.S(4f));
-                dl.AddText(new Vector2(modRectMin.X + UiTheme.S(7f), modRectMin.Y + UiTheme.S(1f)), UiTheme.Col32(modCol), modsStr);
+                dl.AddText(new Vector2(MathF.Floor(modRectMin.X + UiTheme.S(7f)), MathF.Floor(modRectMin.Y + UiTheme.S(1f))), UiTheme.Col32(modCol), modsStr);
+
+                float rightBlockW = MathF.Max(accSz.X, badgeW);
+                if (r.StarRating > 0.0)
+                {
+                    string srStr = string.Create(CultureInfo.InvariantCulture, $"{r.StarRating:0.00}");
+                    var srSz = ImGui.CalcTextSize(srStr);
+                    float starR = UiTheme.S(4.5f);
+                    float srPillW = MathF.Ceiling(srSz.X) + starR * 2f + UiTheme.S(14f);
+                    float srRight = modRectMin.X - UiTheme.S(6f);
+                    var srMin = new Vector2(MathF.Floor(srRight - srPillW), modRectMin.Y);
+                    var srMax = new Vector2(srRight, modRectMax.Y);
+                    var srCol = UiTheme.StarRatingColor(r.StarRating);
+                    dl.AddRectFilled(srMin, srMax, UiTheme.Col32(srCol with { W = 0.16f }), UiTheme.S(4f));
+                    UiTheme.DrawStarIcon(dl, new Vector2(srMin.X + UiTheme.S(6f) + starR, MathF.Floor((srMin.Y + srMax.Y) * 0.5f)), starR, UiTheme.Col32(srCol));
+                    dl.AddText(new Vector2(MathF.Floor(srMin.X + UiTheme.S(6f) + starR * 2f + UiTheme.S(4f)), MathF.Floor(srMin.Y + UiTheme.S(1f))), UiTheme.Col32(srCol), srStr);
+                    rightBlockW = MathF.Max(rightBlockW, badgeW + UiTheme.S(6f) + srPillW);
+                }
 
                 // Left-aligned clipped map title + player subtitle
-                float maxTextX = rightX - MathF.Max(accSz.X, badgeW) - UiTheme.S(14f);
+                float maxTextX = MathF.Floor(rightX - rightBlockW - UiTheme.S(14f));
                 dl.PushClipRect(rowPos + new Vector2(UiTheme.S(12f), 0), new Vector2(maxTextX, rowPos.Y + rowH), true);
-                dl.AddText(rowPos + UiTheme.S(12f, 7f), UiTheme.Col32(UiTheme.TextPrimary), r.BeatmapTitle);
-                dl.AddText(rowPos + UiTheme.S(12f, 27f), UiTheme.Col32(UiTheme.TextSecondary), $"{r.PlayerName}  ·  {r.MaxCombo}x  ·  {r.Timestamp.ToLocalTime():dd.MM.yyyy}");
+                dl.AddText(new Vector2(MathF.Floor(rowPos.X + UiTheme.S(12f)), MathF.Floor(rowPos.Y + UiTheme.S(6f))), UiTheme.Col32(UiTheme.TextPrimary), r.BeatmapTitle);
+                dl.AddText(new Vector2(MathF.Floor(rowPos.X + UiTheme.S(12f)), MathF.Floor(rowPos.Y + UiTheme.S(27f))), UiTheme.Col32(UiTheme.TextSecondary), $"{r.PlayerName}  ·  {r.MaxCombo}x  ·  {r.Timestamp.ToLocalTime():dd.MM.yyyy}");
                 dl.PopClipRect();
 
                 ImGui.Dummy(new Vector2(0, UiTheme.S(2f)));
@@ -1016,12 +1066,17 @@ public sealed class LauncherApp : IDisposable
             UiTheme.Col32(UiTheme.BgCard with { W = 0.98f }),
             UiTheme.Col32(UiTheme.BgCard with { W = 0.98f }));
 
-        // Player & Mods pills in top-left of banner
+        // Player, Mods & Star Rating pills in top-left of banner
         ImGui.SetCursorPos(UiTheme.S(14f, 12f));
         UiTheme.DrawBadge(_selectedReplay.PlayerName, UiTheme.Hex(0x0F1117, 0.80f), UiTheme.TextPrimary);
         ImGui.SameLine();
         string mods = _selectedReplay.Mods.ToShortString();
         UiTheme.DrawBadge(mods, mods == "NM" ? UiTheme.Hex(0x0F1117, 0.72f) : UiTheme.AccentPink with { W = 0.85f }, Vector4.One);
+        if (_selectedReplayStars > 0.0)
+        {
+            ImGui.SameLine();
+            UiTheme.DrawStarBadge(_selectedReplayStars);
+        }
 
         // Map title anchored cleanly near bottom of banner
         if (_fonts != null) ImGui.PushFont(_fonts.Heading);
@@ -1038,15 +1093,15 @@ public sealed class LauncherApp : IDisposable
         ImGui.BeginGroup();
 
         // Accuracy & Combo highlight row
-        float statW = (cardW - UiTheme.S(44f)) * 0.5f;
-        DrawStatTile("##AccTile", L10n.StatAccuracy, $"{_selectedReplay.Accuracy:0.00}%", UiTheme.AccentCyan, statW);
+        float statW = MathF.Floor((cardW - UiTheme.S(44f)) * 0.5f);
+        DrawStatTile("##AccTile", L10n.StatAccuracy, string.Create(CultureInfo.InvariantCulture, $"{_selectedReplay.Accuracy:0.00}%"), UiTheme.AccentCyan, statW);
         ImGui.SameLine();
         DrawStatTile("##ComboTile", L10n.StatMaxCombo, $"{_selectedReplay.MaxCombo}x", UiTheme.AccentPink, statW);
 
         ImGui.Spacing();
 
         // 300 / 100 / 50 / Miss grid
-        float qW = (cardW - UiTheme.S(62f)) * 0.25f;
+        float qW = MathF.Floor((cardW - UiTheme.S(62f)) * 0.25f);
         DrawMiniCountTile("##C300", "300", _selectedReplay.Count300, UiTheme.AccentCyan, qW);
         ImGui.SameLine();
         DrawMiniCountTile("##C100", "100", _selectedReplay.Count100, UiTheme.AccentGreen, qW);
@@ -1137,7 +1192,7 @@ public sealed class LauncherApp : IDisposable
         }
         else if (!string.IsNullOrEmpty(_settings.SelectedSkin))
         {
-            if (UiTheme.SecondaryButton($"{L10n.BtnSetDefaultSkin}##SetDefaultSkin", UiTheme.S(236f, 30f)))
+            if (UiTheme.SecondaryButton($"{L10n.BtnSetDefaultSkin}##SetDefaultSkin", UiTheme.S(236f, 32f)))
             {
                 _settings.SetDefaultSkin(_settings.SelectedSkin);
                 RefreshUserDefaultsCache();
@@ -1281,8 +1336,8 @@ public sealed class LauncherApp : IDisposable
     {
         UiTheme.SectionTitle(L10n.VisualsTitle, _fonts);
 
-        float halfW = (ImGui.GetContentRegionAvail().X - UiTheme.S(12f)) * 0.5f;
-        float topCardH = UiTheme.S(284f);
+        float halfW = MathF.Floor((ImGui.GetContentRegionAvail().X - UiTheme.S(12f)) * 0.5f);
+        float topCardH = UiTheme.S(294f);
 
         // Top-left card: Playfield visuals (non-scrolling)
         UiTheme.BeginCard("##PlayfieldCard", new Vector2(halfW, topCardH), padding: 16f);
@@ -1321,18 +1376,18 @@ public sealed class LauncherApp : IDisposable
         if (ImGui.SliderFloat("##HsVol", ref hs, 0f, 100f, L10n.SliderHitsoundVol)) { _settings.HitsoundVolume = hs / 100f; _settings.Save(); }
 
         ImGui.Spacing();
-        float cardInnerW = ImGui.GetContentRegionAvail().X;
+        float cardInnerW = MathF.Floor(ImGui.GetContentRegionAvail().X);
         float gap = ImGui.GetStyle().ItemSpacing.X;
-        float saveBtnW = MathF.Min(UiTheme.S(236f), (cardInnerW - gap) * 0.60f);
-        float loadBtnW = MathF.Max(UiTheme.S(110f), cardInnerW - saveBtnW - gap);
+        float saveBtnW = MathF.Floor(MathF.Min(UiTheme.S(236f), (cardInnerW - gap) * 0.60f));
+        float loadBtnW = MathF.Floor(MathF.Max(UiTheme.S(110f), cardInnerW - saveBtnW - gap));
 
-        if (UiTheme.SecondaryButton($"{L10n.BtnSaveAllDefaults}##SaveAllDef", new Vector2(saveBtnW, UiTheme.S(30f))))
+        if (UiTheme.SecondaryButton($"{L10n.BtnSaveAllDefaults}##SaveAllDef", new Vector2(saveBtnW, UiTheme.S(34f))))
         {
             SaveAllAsDefaults();
         }
         ImGui.SameLine();
         ImGui.BeginDisabled(!_hasUserDefaults);
-        if (ImGui.Button($"{L10n.BtnLoadMyDefaults}##LoadMyDef", new Vector2(loadBtnW, UiTheme.S(30f))))
+        if (UiTheme.Button($"{L10n.BtnLoadMyDefaults}##LoadMyDef", new Vector2(loadBtnW, UiTheme.S(34f))))
         {
             if (_settings.ApplyUserDefaults())
             {
@@ -1346,7 +1401,7 @@ public sealed class LauncherApp : IDisposable
         ImGui.EndDisabled();
 
         ImGui.Spacing();
-        if (ImGui.Button($"{L10n.BtnFactoryDefaults}##FactoryDef", new Vector2(saveBtnW, UiTheme.S(28f))))
+        if (UiTheme.Button($"{L10n.BtnFactoryDefaults}##FactoryDef", new Vector2(saveBtnW, UiTheme.S(32f))))
         {
             _settings.ResetToFactoryDefaults();
             _settings.Save();
@@ -1598,6 +1653,35 @@ public sealed class LauncherApp : IDisposable
             try { File.Delete(_lastExportedFile); } catch { }
         }
         _mode = AppMode.Launcher;
+    }
+
+    public bool RenderPreviewFrameForScreenshot(double timeMs, string? overrideSkinName = null)
+    {
+        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplayBeatmapPath)) return false;
+
+        string? skinName = !string.IsNullOrEmpty(overrideSkinName) ? overrideSkinName : _settings.SelectedSkin;
+        string? skinDir = string.IsNullOrEmpty(skinName) || string.IsNullOrEmpty(_settings.OsuPath)
+            ? null
+            : Path.Combine(_settings.OsuPath, "Skins", skinName);
+
+        var map = BeatmapParser.ParseFile(_selectedReplayBeatmapPath);
+        var diff = DifficultyMods.PrepareBeatmapForMods(map, _selectedReplay.Mods);
+        var sim = HitSimulator.Simulate(map, _selectedReplay, diff);
+        PpTimeline.PopulatePp(map, _selectedReplay.Mods, sim);
+        var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
+        using var skinRes = new SkinResources(_gl, skinData);
+
+        double startMs = map.HitObjects.Count > 0 ? map.HitObjects[0].Time - 2000.0 : 0.0;
+        double endMs = map.HitObjects.Count > 0 ? map.HitObjects[^1].EndTime + 2000.0 : 10000.0;
+
+        _scene.LoadSession(map, _selectedReplay, diff, sim, skinRes, _settings, startMs, endMs);
+
+        // If requested timeMs <= 0, pick a lively moment ~25% into the map
+        double targetMs = timeMs > 0 ? timeMs : (map.HitObjects.Count > 0 ? map.HitObjects[Math.Min(map.HitObjects.Count - 1, map.HitObjects.Count / 4)].Time - 40.0 : 5000.0);
+        int w = Math.Max(1, _window.FramebufferSize.X);
+        int h = Math.Max(1, _window.FramebufferSize.Y);
+        _scene.Draw(targetMs, 0, w, h);
+        return true;
     }
 
     public void Dispose()

@@ -23,6 +23,7 @@ public sealed class SkinConfig
     public List<RgbColor> ComboColours { get; } = new();
     public RgbColor SliderBorder { get; set; } = new(255, 255, 255);
     public RgbColor? SliderTrackOverride { get; set; }
+    public RgbColor? InputOverlayText { get; set; }
 
     // Fonts
     public string HitCirclePrefix { get; set; } = "default";
