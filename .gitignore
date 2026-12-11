@@ -1,0 +1,22 @@
+# Build outputs
+bin/
+obj/
+publish/
+
+# External tools & local test/output data
+tools/ffmpeg/
+testdata/
+Output/
+
+# IDE / User files
+*.user
+*.suo
+.vs/
+
+# Media & runtime artifacts
+*.mp4
+*.wav
+cache.json
+settings.json
+imgui.ini
+crash.log

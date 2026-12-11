@@ -1,0 +1,192 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Silk.NET.OpenGL;
+
+namespace OsuRender.App.Graphics;
+
+public sealed class SpriteBatch : IDisposable
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Vertex
+    {
+        public Vector2 Pos;
+        public Vector2 Uv;
+        public Vector4 Color;
+    }
+
+    private const int MaxQuads = 4096;
+    private const int MaxVertices = MaxQuads * 4;
+    private const int MaxIndices = MaxQuads * 6;
+
+    private readonly GL _gl;
+    private readonly GlShader _shader;
+    private readonly uint _vao;
+    private readonly uint _vbo;
+    private readonly uint _ebo;
+    private readonly Vertex[] _vertices = new Vertex[MaxVertices];
+
+    public GlTexture WhiteTexture { get; }
+
+    private int _quadCount;
+    private uint _currentTexture;
+    private bool _currentAdditive;
+    private Matrix4x4 _projection = Matrix4x4.Identity;
+
+    private const string VertexSrc = """
+        #version 330 core
+        layout(location = 0) in vec2 aPos;
+        layout(location = 1) in vec2 aUv;
+        layout(location = 2) in vec4 aColor;
+        uniform mat4 uProj;
+        out vec2 vUv;
+        out vec4 vColor;
+        void main() {
+            vUv = aUv;
+            vColor = aColor;
+            gl_Position = uProj * vec4(aPos, 0.0, 1.0);
+        }
+        """;
+
+    private const string FragmentSrc = """
+        #version 330 core
+        in vec2 vUv;
+        in vec4 vColor;
+        uniform sampler2D uTex;
+        out vec4 FragColor;
+        void main() {
+            FragColor = texture(uTex, vUv) * vColor;
+        }
+        """;
+
+    public unsafe SpriteBatch(GL gl)
+    {
+        _gl = gl;
+        _shader = new GlShader(gl, VertexSrc, FragmentSrc);
+        WhiteTexture = GlTexture.CreateWhite1x1(gl);
+
+        _vao = _gl.GenVertexArray();
+        _vbo = _gl.GenBuffer();
+        _ebo = _gl.GenBuffer();
+
+        _gl.BindVertexArray(_vao);
+
+        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _vbo);
+        _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(MaxVertices * sizeof(Vertex)), null, BufferUsageARB.DynamicDraw);
+
+        uint[] indices = new uint[MaxIndices];
+        for (uint i = 0; i < MaxQuads; i++)
+        {
+            uint v = i * 4;
+            uint idx = i * 6;
+            indices[idx] = v;
+            indices[idx + 1] = v + 1;
+            indices[idx + 2] = v + 2;
+            indices[idx + 3] = v + 2;
+            indices[idx + 4] = v + 3;
+            indices[idx + 5] = v;
+        }
+        _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, _ebo);
+        fixed (uint* pIdx = indices)
+            _gl.BufferData(BufferTargetARB.ElementArrayBuffer, (nuint)(indices.Length * sizeof(uint)), pIdx, BufferUsageARB.StaticDraw);
+
+        uint stride = (uint)sizeof(Vertex);
+        _gl.EnableVertexAttribArray(0);
+        _gl.VertexAttribPointer(0, 2, VertexAttribPointerType.Float, false, stride, (void*)0);
+        _gl.EnableVertexAttribArray(1);
+        _gl.VertexAttribPointer(1, 2, VertexAttribPointerType.Float, false, stride, (void*)sizeof(Vector2));
+        _gl.EnableVertexAttribArray(2);
+        _gl.VertexAttribPointer(2, 4, VertexAttribPointerType.Float, false, stride, (void*)(sizeof(Vector2) * 2));
+
+        _gl.BindVertexArray(0);
+    }
+
+    public void Begin(Matrix4x4 projection)
+    {
+        _projection = projection;
+        _quadCount = 0;
+        _currentTexture = 0;
+        _currentAdditive = false;
+    }
+
+    public void Draw(GlTexture tex, Vector2 center, Vector2 size, Vector4 color, float rotationRad = 0f, bool additive = false)
+    {
+        if (color.W <= 0.001f || size.X <= 0f || size.Y <= 0f) return;
+
+        if (_quadCount >= MaxQuads || (_quadCount > 0 && (_currentTexture != tex.Handle || _currentAdditive != additive)))
+            Flush();
+
+        _currentTexture = tex.Handle;
+        _currentAdditive = additive;
+
+        float hw = size.X * 0.5f;
+        float hh = size.Y * 0.5f;
+
+        Vector2 p0, p1, p2, p3;
+        if (MathF.Abs(rotationRad) < 1e-5f)
+        {
+            p0 = new Vector2(center.X - hw, center.Y - hh);
+            p1 = new Vector2(center.X + hw, center.Y - hh);
+            p2 = new Vector2(center.X + hw, center.Y + hh);
+            p3 = new Vector2(center.X - hw, center.Y + hh);
+        }
+        else
+        {
+            float c = MathF.Cos(rotationRad);
+            float s = MathF.Sin(rotationRad);
+            p0 = center + Rotate(-hw, -hh, c, s);
+            p1 = center + Rotate(hw, -hh, c, s);
+            p2 = center + Rotate(hw, hh, c, s);
+            p3 = center + Rotate(-hw, hh, c, s);
+        }
+
+        int v = _quadCount * 4;
+        _vertices[v] = new Vertex { Pos = p0, Uv = new Vector2(0, 0), Color = color };
+        _vertices[v + 1] = new Vertex { Pos = p1, Uv = new Vector2(1, 0), Color = color };
+        _vertices[v + 2] = new Vertex { Pos = p2, Uv = new Vector2(1, 1), Color = color };
+        _vertices[v + 3] = new Vertex { Pos = p3, Uv = new Vector2(0, 1), Color = color };
+        _quadCount++;
+    }
+
+    public void DrawRect(Vector2 topLeft, Vector2 size, Vector4 color, bool additive = false)
+    {
+        Draw(WhiteTexture, topLeft + size * 0.5f, size, color, 0f, additive);
+    }
+
+    private static Vector2 Rotate(float x, float y, float c, float s) => new(x * c - y * s, x * s + y * c);
+
+    public unsafe void Flush()
+    {
+        if (_quadCount == 0) return;
+
+        _gl.Disable(EnableCap.DepthTest);
+        _gl.Enable(EnableCap.Blend);
+        _gl.BlendFunc(BlendingFactor.SrcAlpha, _currentAdditive ? BlendingFactor.One : BlendingFactor.OneMinusSrcAlpha);
+
+        _shader.Use();
+        _shader.SetMatrix4("uProj", _projection);
+        _shader.SetInt("uTex", 0);
+
+        _gl.ActiveTexture(TextureUnit.Texture0);
+        _gl.BindTexture(TextureTarget.Texture2D, _currentTexture);
+
+        _gl.BindVertexArray(_vao);
+        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _vbo);
+        fixed (Vertex* pVerts = _vertices)
+        {
+            _gl.BufferSubData(BufferTargetARB.ArrayBuffer, 0, (nuint)(_quadCount * 4 * sizeof(Vertex)), pVerts);
+        }
+        _gl.DrawElements(PrimitiveType.Triangles, (uint)(_quadCount * 6), DrawElementsType.UnsignedInt, null);
+        _gl.BindVertexArray(0);
+
+        _quadCount = 0;
+    }
+
+    public void Dispose()
+    {
+        WhiteTexture.Dispose();
+        _shader.Dispose();
+        _gl.DeleteBuffer(_vbo);
+        _gl.DeleteBuffer(_ebo);
+        _gl.DeleteVertexArray(_vao);
+    }
+}
