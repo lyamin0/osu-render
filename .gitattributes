@@ -10,6 +10,7 @@
 *.yaml text
 
 *.png binary
+*.ico binary
 *.jpg binary
 *.jpeg binary
 *.ico binary

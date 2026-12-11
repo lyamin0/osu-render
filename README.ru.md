@@ -9,10 +9,16 @@
 Написан с нуля на C# / .NET 8 с использованием OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio и FFmpeg (NVENC / libx264). Работает полностью офлайн.
 
 [![CI](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml/badge.svg)](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lyamin0/osu-render?color=FF5C9E&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C)](https://github.com/lyamin0/osu-render/releases/latest)
 ![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)
 ![OpenGL 3.3](https://img.shields.io/badge/OpenGL-3.3%20Core-5586A4?logo=opengl&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+
+<br/>
+
+### [Скачать OsuRender-Setup.exe (Windows x64)](https://github.com/lyamin0/osu-render/releases/latest/download/OsuRender-Setup.exe)
+<sub>Один файл установщика · Без прав администратора · .NET 8 и FFmpeg уже внутри · Ярлык на Рабочем столе и в меню «Пуск»</sub>
 
 </div>
 
@@ -45,7 +51,7 @@
 - **Автоопределение библиотеки osu!** — Автоматическое чтение `osu!.db`, папок `Songs`, `Replays` и `Skins`, а также сопоставление реплеев с картами по MD5-хэшу.
 - **Полная поддержка скинов osu!** — Чтение `skin.ini`, текстур `@2x`, анимированных элементов, комбо-цветов и хитсаундов, плюс встроенный процедурный скин на случай отсутствия файлов.
 - **Моды, симуляция попаданий и Live PP** — Полная визуальная и игровая поддержка `HR`, `HD`, `EZ`, `DT`, `NC`, `HT` (а также значки модов `NF`, `SO`, `PF`, `SD`, `FL`). Точная симуляция попаданий в стиле osu!stable управляет комбо, счётом, точностью, HP, полосой разброса (hit error) и расчётом текущего + итогового PP, портированным из `ppy/osu`.
-- **Продуманные настройки по умолчанию** — Затемнение фона 90%, громкость музыки 70%, громкость хитсаундов 50%, вытягивающиеся слайдеры (snaking sliders), настройка размера и следа курсора, а также переключение всех элементов HUD (счёт, комбо, точность, HP-бар, hit error, оверлей клавиш, live PP, моды, имя игрока, шкала прогресса).
+- **Сохранение настроек и свой профиль по умолчанию** — Выбранный скин, папка osu!, разрешение, FPS, кодек, громкость, затемнение и элементы HUD автоматически сохраняются в `%LOCALAPPDATA%\OsuRender\` и не слетают при обновлениях. Любой скин можно закрепить как скин по умолчанию, а весь набор параметров — сохранить и вернуть в один клик. Заводские значения: затемнение фона 90%, музыка 70%, хитсаунды 50%.
 - **100% офлайн** — Не требует аккаунтов, API-ключей или подключения к интернету.
 
 ---
@@ -64,13 +70,22 @@
 
 ## Быстрый старт
 
-### Требования
+### Вариант 1 — Простая установка для Windows (Рекомендуется)
+
+1. Скачайте **[OsuRender-Setup.exe](https://github.com/lyamin0/osu-render/releases/latest/download/OsuRender-Setup.exe)** со страницы [GitHub Releases](https://github.com/lyamin0/osu-render/releases/latest).
+2. Запустите установщик (права администратора, .NET SDK и отдельная установка FFmpeg не требуются).
+3. Откройте **OsuRender** с ярлыка на Рабочем столе или из меню «Пуск».
+
+### Вариант 2 — Сборка из исходников
+
+#### Требования
 
 - **Windows 10 / 11 (x64)** с видеокартой, поддерживающей **OpenGL 3.3+**
 - **[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)** (для сборки из исходников)
 - Опционально: видеокарта NVIDIA для аппаратного кодирования NVENC (при отсутствии автоматически используется CPU `libx264`)
+- Опционально: [Inno Setup 6](https://jrsoftware.org/isinfo.php) для сборки установщика `OsuRender-Setup.exe` через `.\scripts\build-installer.ps1`
 
-### Сборка автономной версии
+#### Сборка автономной версии
 
 ```powershell
 git clone https://github.com/lyamin0/osu-render.git

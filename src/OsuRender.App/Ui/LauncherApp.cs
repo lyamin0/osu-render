@@ -79,6 +79,8 @@ public sealed class LauncherApp : IDisposable
 
     private string _outputFileName = "render.mp4";
     private int _resPresetIndex = 1; // 1080p
+    private string? _userDefaultSkin;
+    private bool _hasUserDefaults;
 
     private PreparedSession? _activeSession;
     private SkinResources? _activeSkinRes;
@@ -109,6 +111,7 @@ public sealed class LauncherApp : IDisposable
         _scene = new PlayfieldScene(gl, window.FramebufferSize.X, window.FramebufferSize.Y);
 
         SyncPresetIndicesFromSettings();
+        RefreshUserDefaultsCache();
 
         foreach (var kb in input.Keyboards)
             kb.KeyDown += OnKeyDown;
@@ -158,7 +161,13 @@ public sealed class LauncherApp : IDisposable
                 _library = t.Result;
                 _statusMessage = $"Библиотека готова: {_library.Replays.Count} реплеев · {_library.Skins.Count} скинов · {_library.BeatmapIndex.Count:N0} карт";
                 if (string.IsNullOrEmpty(_settings.SelectedSkin) && _library.Skins.Count > 0)
-                    _settings.SelectedSkin = _library.Skins[0];
+                {
+                    string? defSkin = AppSettings.GetUserDefaultSkin();
+                    _settings.SelectedSkin = (!string.IsNullOrEmpty(defSkin) && _library.Skins.Contains(defSkin, StringComparer.OrdinalIgnoreCase))
+                        ? defSkin
+                        : _library.Skins[0];
+                    _settings.Save();
+                }
                 if (_selectedReplay == null && _library.Replays.Count > 0)
                     SelectReplayFromLibrary(0);
             }
@@ -485,7 +494,7 @@ public sealed class LauncherApp : IDisposable
             _activeSection = NavSection.Visuals;
 
         // Bottom summary card inside sidebar
-        float summaryH = 128f;
+        float summaryH = 182f;
         float bottomY = MathF.Max(ImGui.GetCursorPosY() + 16f, totalH - summaryH - 18f);
         ImGui.SetCursorPosY(bottomY);
 
@@ -503,6 +512,11 @@ public sealed class LauncherApp : IDisposable
         };
         UiTheme.Text(UiTheme.AccentCyan, $"{codecShort} · CQ {_settings.Quality}");
         UiTheme.Text(UiTheme.TextSecondary, $"Фон {_settings.BackgroundDim * 100:0}% · {_settings.MusicVolume * 100:0}% / {_settings.HitsoundVolume * 100:0}%");
+        ImGui.Spacing();
+        if (ImGui.Button("Сохранить по умолч.", new Vector2(-1, 28f)))
+        {
+            SaveAllAsDefaults();
+        }
         UiTheme.EndCard();
         ImGui.PopStyleColor();
     }
@@ -808,12 +822,26 @@ public sealed class LauncherApp : IDisposable
         ImGui.PopStyleColor();
     }
 
+    private void RefreshUserDefaultsCache()
+    {
+        _hasUserDefaults = AppSettings.HasUserDefaults();
+        _userDefaultSkin = AppSettings.GetUserDefaultSkin();
+    }
+
+    private void SaveAllAsDefaults()
+    {
+        _settings.Save();
+        _settings.SaveAsUserDefaults();
+        RefreshUserDefaultsCache();
+        _statusMessage = "Все текущие настройки (скин, видео, звук, HUD) сохранены как профиль по умолчанию!";
+    }
+
     private void DrawSkinSection()
     {
         UiTheme.SectionTitle("Скин osu!", _fonts);
 
-        UiTheme.BeginCard("##SkinPickerCard", new Vector2(-1, 148f), padding: 18f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Установленный скин из папки Skins:");
+        UiTheme.BeginCard("##SkinPickerCard", new Vector2(-1, 192f), padding: 18f);
+        UiTheme.Text(UiTheme.TextSecondary, "Установленный скин из папки Skins:");
         ImGui.Spacing();
         ImGui.SetNextItemWidth(460f);
         string previewSkin = string.IsNullOrEmpty(_settings.SelectedSkin) ? "(не выбран)" : _settings.SelectedSkin;
@@ -830,8 +858,28 @@ public sealed class LauncherApp : IDisposable
             }
             ImGui.EndCombo();
         }
+
+        ImGui.SameLine();
+        bool isDefaultSkin = !string.IsNullOrEmpty(_settings.SelectedSkin) &&
+                             _settings.SelectedSkin.Equals(_userDefaultSkin, StringComparison.OrdinalIgnoreCase);
+        if (isDefaultSkin)
+        {
+            UiTheme.DrawBadge("Скин по умолчанию", UiTheme.AccentGreen with { W = 0.16f }, UiTheme.AccentGreen);
+        }
+        else if (!string.IsNullOrEmpty(_settings.SelectedSkin))
+        {
+            if (UiTheme.SecondaryButton("Сделать скином по умолчанию", new Vector2(236f, 30f)))
+            {
+                _settings.SetDefaultSkin(_settings.SelectedSkin);
+                RefreshUserDefaultsCache();
+                _statusMessage = $"Скин по умолчанию сохранён: {_settings.SelectedSkin}";
+            }
+        }
+
         ImGui.Spacing();
-        ImGui.TextColored(UiTheme.TextMuted, $"Найдено скинов: {_library.Skins.Count}. Недостающие элементы дополняются встроенным скином.");
+        UiTheme.Text(UiTheme.TextMuted, $"Найдено скинов: {_library.Skins.Count}. Выбранный скин автоматически запоминается между запусками.");
+        if (!string.IsNullOrEmpty(_userDefaultSkin))
+            UiTheme.Text(UiTheme.TextSecondary, $"Сохранённый скин по умолчанию: {_userDefaultSkin}");
         UiTheme.EndCard();
 
         ImGui.Spacing();
@@ -987,9 +1035,9 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.SameLine();
 
-        // Top-right card: Audio volumes + Reset button
+        // Top-right card: Audio volumes + Profile defaults
         UiTheme.BeginCard("##AudioCard", new Vector2(0, 206f), padding: 16f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Звук");
+        UiTheme.Text(UiTheme.TextSecondary, "Звук и профиль по умолчанию");
         ImGui.Spacing();
 
         float mus = _settings.MusicVolume * 100f;
@@ -1001,12 +1049,31 @@ public sealed class LauncherApp : IDisposable
         if (ImGui.SliderFloat("##HsVol", ref hs, 0f, 100f, "Громкость хитсаундов: %.0f%%")) { _settings.HitsoundVolume = hs / 100f; _settings.Save(); }
 
         ImGui.Spacing();
-        UiTheme.Text(UiTheme.TextMuted, "По умолчанию: фон 90%, музыка 70%, хитсаунды 50%");
-        ImGui.Spacing();
-        if (ImGui.Button("Сбросить по умолчанию", new Vector2(210, 30)))
+        if (UiTheme.SecondaryButton("Сохранить всё по умолчанию", new Vector2(230f, 30f)))
         {
-            _settings.ResetVisualAndAudioDefaults();
+            SaveAllAsDefaults();
+        }
+        ImGui.SameLine();
+        ImGui.BeginDisabled(!_hasUserDefaults);
+        if (ImGui.Button("Загрузить мои", new Vector2(130f, 30f)))
+        {
+            if (_settings.ApplyUserDefaults())
+            {
+                _settings.Save();
+                SyncPresetIndicesFromSettings();
+                _osuPathInput = _settings.OsuPath;
+                _statusMessage = "Загружены ваши сохранённые настройки по умолчанию.";
+            }
+        }
+        ImGui.EndDisabled();
+
+        ImGui.Spacing();
+        if (ImGui.Button("Заводские (90% / 70% / 50%)", new Vector2(230f, 28f)))
+        {
+            _settings.ResetToFactoryDefaults();
             _settings.Save();
+            SyncPresetIndicesFromSettings();
+            _statusMessage = "Сброшено к заводским настройкам (фон 90%, музыка 70%, хитсаунды 50%).";
         }
         UiTheme.EndCard();
 

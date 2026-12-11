@@ -9,6 +9,10 @@
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>latest</LangVersion>
     <AssemblyName>OsuRender</AssemblyName>
+    <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>OsuRender</Product>
+    <Authors>Andrey Lyamin</Authors>
   </PropertyGroup>
 
   <ItemGroup>

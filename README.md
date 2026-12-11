@@ -9,10 +9,16 @@
 Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio, and FFmpeg (NVENC / libx264). Works 100% offline.
 
 [![CI](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml/badge.svg)](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lyamin0/osu-render?color=FF5C9E&label=Download)](https://github.com/lyamin0/osu-render/releases/latest)
 ![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)
 ![OpenGL 3.3](https://img.shields.io/badge/OpenGL-3.3%20Core-5586A4?logo=opengl&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+
+<br/>
+
+### [Download OsuRender-Setup.exe (Windows x64)](https://github.com/lyamin0/osu-render/releases/latest/download/OsuRender-Setup.exe)
+<sub>Single-file installer · No admin rights required · Includes .NET 8 & FFmpeg · Creates Desktop & Start Menu shortcut</sub>
 
 </div>
 
@@ -45,7 +51,7 @@ Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio
 - **Auto-Detected osu! Library** — Automatically reads `osu!.db` along with `Songs`, `Replays`, and `Skins` folders, and matches replays to beatmaps by MD5 hash.
 - **Full osu! Skin Support** — Parses `skin.ini`, `@2x` HD textures, animated elements, custom combo colors, and hitsound banks, backed by a clean built-in procedural fallback skin.
 - **Mods, Hit Simulation & Live PP** — Full visual and gameplay support for `HR`, `HD`, `EZ`, `DT`, `NC`, and `HT` (plus `NF`, `SO`, `PF`, `SD`, `FL` mod badges). Accurate osu!stable-style hit simulation drives combo, score, accuracy, HP, hit error bar, and live + final PP ported from `ppy/osu`.
-- **Sensible Defaults & Full Customization** — Ships with 90% background dim, 70% music volume, 50% hitsound volume, snaking sliders, configurable cursor size/trail, and toggleable HUD widgets (score, combo, accuracy, HP bar, hit error meter, key overlay, live PP, mods, player info, progress bar).
+- **Persistent Settings & Custom Defaults** — All selections (default skin, osu! folder, resolution, FPS, codec, audio volumes, dim, and HUD toggles) are automatically saved in `%LOCALAPPDATA%\OsuRender\`. You can pin your favorite skin as default or save/restore your entire custom defaults profile in one click. Factory defaults: 90% background dim, 70% music volume, 50% hitsound volume.
 - **100% Offline** — No accounts, API keys, or cloud services required.
 
 ---
@@ -64,13 +70,22 @@ Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio
 
 ## Quick Start
 
-### Prerequisites
+### Option 1 — Easy Windows Installer (Recommended)
+
+1. Download **[OsuRender-Setup.exe](https://github.com/lyamin0/osu-render/releases/latest/download/OsuRender-Setup.exe)** from [GitHub Releases](https://github.com/lyamin0/osu-render/releases/latest).
+2. Run the installer (no administrator rights, .NET SDK, or FFmpeg setup required).
+3. Launch **OsuRender** from your Desktop or Start Menu.
+
+### Option 2 — Build from Source
+
+#### Prerequisites
 
 - **Windows 10 / 11 (x64)** with an **OpenGL 3.3+** compatible GPU
 - **[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)** (for building from source)
 - Optional: NVIDIA GPU for NVENC hardware encoding (automatically falls back to CPU `libx264` if unavailable)
+- Optional: [Inno Setup 6](https://jrsoftware.org/isinfo.php) to package `OsuRender-Setup.exe` via `.\scripts\build-installer.ps1`
 
-### Build Standalone Release
+#### Build Standalone Release
 
 ```powershell
 git clone https://github.com/lyamin0/osu-render.git
