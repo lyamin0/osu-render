@@ -8,6 +8,10 @@ public sealed record UiFonts(ImFontPtr Regular, ImFontPtr Heading, ImFontPtr Tit
 
 public static class UiTheme
 {
+    public static float Scale { get; set; } = 1f;
+    public static float S(float px) => MathF.Round(px * Scale);
+    public static Vector2 S(float x, float y) => new(S(x), S(y));
+
     // Layered dark palette (osu!lazer / modern desktop dark)
     public static readonly Vector4 BgWindow = Hex(0x0F1117);
     public static readonly Vector4 BgSidebar = Hex(0x151822);
@@ -55,12 +59,14 @@ public static class UiTheme
         catch { }
     }
 
-    public static void ApplyModernDarkTheme()
+    public static void ApplyModernDarkTheme(float dpiScale = 1f)
     {
+        Scale = Math.Clamp(dpiScale, 1.0f, 2.5f);
+
         var style = ImGui.GetStyle();
         var colors = style.Colors;
 
-        // Geometry (4/8px grid)
+        // Geometry (4/8px grid, scaled below by ScaleAllSizes)
         style.WindowRounding = 0f;
         style.ChildRounding = 10f;
         style.FrameRounding = 6f;
@@ -80,6 +86,9 @@ public static class UiTheme
         style.ItemInnerSpacing = new Vector2(8, 6);
         style.ScrollbarSize = 10f;
         style.GrabMinSize = 14f;
+
+        if (Scale > 1.001f)
+            style.ScaleAllSizes(Scale);
 
         colors[(int)ImGuiCol.Text] = TextPrimary;
         colors[(int)ImGuiCol.TextDisabled] = TextMuted;
@@ -149,7 +158,7 @@ public static class UiTheme
         return clicked;
     }
 
-    public static bool ChipButton(string label, bool selected, float width = 0f)
+    public static bool ChipButton(string label, bool selected, float width = 0f, float height = 32f)
     {
         if (selected)
         {
@@ -170,7 +179,8 @@ public static class UiTheme
             ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1f);
         }
 
-        bool clicked = ImGui.Button(label, new Vector2(width, 32f));
+        float w = width > 0f ? S(width) : width;
+        bool clicked = ImGui.Button(label, new Vector2(w, S(height)));
         ImGui.PopStyleColor(5);
         ImGui.PopStyleVar();
         return clicked;
@@ -180,26 +190,30 @@ public static class UiTheme
     {
         var cursorPos = ImGui.GetCursorScreenPos();
         float availW = ImGui.GetContentRegionAvail().X;
+        float h = S(height);
 
         ImGui.PushStyleColor(ImGuiCol.Button, active ? AccentPink with { W = 0.16f } : Vector4.Zero);
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, active ? AccentPink with { W = 0.22f } : BgCardHover);
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, AccentPink with { W = 0.30f });
         ImGui.PushStyleColor(ImGuiCol.Text, active ? TextPrimary : TextSecondary);
-        ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, new Vector2(0.08f, 0.5f));
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 8f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, new Vector2(0f, 0.5f));
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, S(14f, 7f));
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, S(8f));
 
-        bool clicked = ImGui.Button(label, new Vector2(availW, height));
+        bool clicked = ImGui.Button(label, new Vector2(availW, h));
 
-        ImGui.PopStyleVar(2);
+        ImGui.PopStyleVar(3);
         ImGui.PopStyleColor(4);
 
         if (active)
         {
             var dl = ImGui.GetWindowDrawList();
+            float inset = S(8f);
+            float barW = MathF.Max(3f, S(3.5f));
             dl.AddRectFilled(
-                new Vector2(cursorPos.X, cursorPos.Y + 8f),
-                new Vector2(cursorPos.X + 3.5f, cursorPos.Y + height - 8f),
-                Col32(AccentPink), 2f);
+                new Vector2(cursorPos.X, cursorPos.Y + inset),
+                new Vector2(cursorPos.X + barW, cursorPos.Y + h - inset),
+                Col32(AccentPink), S(2f));
         }
 
         return clicked;
@@ -210,9 +224,9 @@ public static class UiTheme
         var dl = ImGui.GetWindowDrawList();
         var pos = ImGui.GetCursorScreenPos();
         var textSz = ImGui.CalcTextSize(text);
-        var pad = new Vector2(8, 3);
+        var pad = S(8f, 3f);
         var size = textSz + pad * 2;
-        dl.AddRectFilled(pos, pos + size, Col32(bg), 5f);
+        dl.AddRectFilled(pos, pos + size, Col32(bg), S(5f));
         dl.AddText(pos + pad, Col32(fg), text);
         ImGui.Dummy(size);
     }
@@ -226,13 +240,30 @@ public static class UiTheme
 
     public static void BeginCard(string id, Vector2 size, float padding = 16f)
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(padding, padding));
-        ImGui.BeginChild(id, size, ImGuiChildFlags.Border | ImGuiChildFlags.AlwaysUseWindowPadding, ImGuiWindowFlags.NoScrollbar);
+        float pad = padding > 0f ? S(padding) : 0f;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(pad, pad));
+        ImGui.BeginChild(
+            id,
+            size,
+            ImGuiChildFlags.Border | ImGuiChildFlags.AlwaysUseWindowPadding,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+    }
+
+    public static void BeginAutoCard(string id, float width = -1f, float padding = 16f)
+    {
+        float pad = padding > 0f ? S(padding) : 0f;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(pad, pad));
+        ImGui.BeginChild(
+            id,
+            new Vector2(width, 0f),
+            ImGuiChildFlags.Border | ImGuiChildFlags.AlwaysUseWindowPadding | ImGuiChildFlags.AutoResizeY,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
     }
 
     public static void BeginScrollCard(string id, Vector2 size, float padding = 14f)
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(padding, padding));
+        float pad = padding > 0f ? S(padding) : 0f;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(pad, pad));
         ImGui.BeginChild(id, size, ImGuiChildFlags.Border | ImGuiChildFlags.AlwaysUseWindowPadding);
     }
 

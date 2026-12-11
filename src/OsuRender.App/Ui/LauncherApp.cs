@@ -16,6 +16,7 @@ using OsuRender.Core.Replays;
 using OsuRender.Core.Settings;
 using OsuRender.Core.Simulation;
 using OsuRender.Core.Skinning;
+using OsuRender.Core.Updates;
 
 namespace OsuRender.App.Ui;
 
@@ -47,6 +48,13 @@ public sealed class LauncherApp : IDisposable
         public required MixedAudio Audio { get; init; }
     }
 
+    private sealed class ActionProgress<T> : IProgress<T>
+    {
+        private readonly Action<T> _callback;
+        public ActionProgress(Action<T> callback) => _callback = callback;
+        public void Report(T value) => _callback(value);
+    }
+
     private readonly IWindow _window;
     private readonly GL _gl;
     private readonly AppSettings _settings;
@@ -59,6 +67,7 @@ public sealed class LauncherApp : IDisposable
     private string _prepareStatus = string.Empty;
     private string _statusMessage = string.Empty;
     private string _errorMessage = string.Empty;
+    private bool _statusIsLibraryReady;
 
     private OsuLibrary _library = new();
     private bool _libraryLoading;
@@ -82,6 +91,17 @@ public sealed class LauncherApp : IDisposable
     private string? _userDefaultSkin;
     private bool _hasUserDefaults;
 
+    // Auto-updater state
+    private volatile UpdateInfo? _availableUpdate;
+    private volatile bool _updateDismissed;
+    private volatile bool _checkingUpdates;
+    private volatile bool _downloadingUpdate;
+    private long _updateDownloadedBytes;
+    private long _updateTotalBytes;
+    private string _updateError = string.Empty;
+    private CancellationTokenSource? _updateCts;
+    private string? _pendingInstallerPath;
+
     private PreparedSession? _activeSession;
     private SkinResources? _activeSkinRes;
     private PreviewPlayer? _previewPlayer;
@@ -91,24 +111,33 @@ public sealed class LauncherApp : IDisposable
 
     public bool IsLibraryReady => _libraryLoaded && !_libraryLoading;
 
-    private static readonly (string Label, int W, int H)[] ResPresets =
+    private static readonly (string Label, int W, int H)[] FixedResPresets =
     {
         ("720p", 1280, 720),
         ("1080p", 1920, 1080),
         ("1440p", 2560, 1440),
-        ("4K", 3840, 2160),
-        ("Своё", 0, 0)
+        ("4K", 3840, 2160)
     };
 
     private static readonly int[] FpsPresets = { 30, 60, 120, 144, 240 };
 
-    public LauncherApp(IWindow window, GL gl, IInputContext input, AppSettings settings, UiFonts? fonts = null)
+    public LauncherApp(
+        IWindow window,
+        GL gl,
+        IInputContext input,
+        AppSettings settings,
+        UiFonts? fonts = null,
+        string? initialTab = null,
+        bool isHeadless = false)
     {
         _window = window;
         _gl = gl;
         _settings = settings;
         _fonts = fonts;
         _scene = new PlayfieldScene(gl, window.FramebufferSize.X, window.FramebufferSize.Y);
+
+        L10n.SetLanguage(_settings.UiLanguage);
+        _activeSection = ParseInitialTab(initialTab);
 
         SyncPresetIndicesFromSettings();
         RefreshUserDefaultsCache();
@@ -127,14 +156,120 @@ public sealed class LauncherApp : IDisposable
             ReloadLibraryAsync(detected);
         else
             _libraryLoaded = true;
+
+        if (_settings.CheckUpdatesOnStartup && !isHeadless)
+            StartUpdateCheck(manual: false);
+    }
+
+    private static NavSection ParseInitialTab(string? tab)
+    {
+        if (string.IsNullOrWhiteSpace(tab)) return NavSection.Replays;
+        return tab.Trim().ToLowerInvariant() switch
+        {
+            "skin" => NavSection.Skin,
+            "video" => NavSection.Video,
+            "visuals" => NavSection.Visuals,
+            _ => NavSection.Replays
+        };
+    }
+
+    private void SetStatus(string msg, bool isLibraryReady = false)
+    {
+        _statusMessage = msg;
+        _statusIsLibraryReady = isLibraryReady;
+    }
+
+    private void SwitchLanguage(string lang)
+    {
+        if (string.Equals(_settings.UiLanguage, lang, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _settings.UiLanguage = lang;
+        _settings.Save();
+        L10n.SetLanguage(lang);
+
+        if (_statusIsLibraryReady)
+            SetStatus(L10n.StatusLibraryReady(_library.Replays.Count, _library.Skins.Count, _library.BeatmapIndex.Count), isLibraryReady: true);
+    }
+
+    private void StartUpdateCheck(bool manual)
+    {
+        if (_checkingUpdates || _downloadingUpdate) return;
+        _checkingUpdates = true;
+        _updateError = string.Empty;
+
+        string currentVer = Program.CurrentVersion;
+        Task.Run(() => AppUpdater.CheckForUpdateAsync(currentVer)).ContinueWith(t =>
+        {
+            _checkingUpdates = false;
+            if (t.IsCompletedSuccessfully)
+            {
+                var info = t.Result;
+                if (info != null)
+                {
+                    _availableUpdate = info;
+                    _updateDismissed = false;
+                }
+                else if (manual)
+                {
+                    SetStatus(L10n.UpdateUpToDate(currentVer));
+                }
+            }
+            else if (manual)
+            {
+                _errorMessage = L10n.UpdateCheckFailed;
+            }
+        });
+    }
+
+    private void StartUpdateDownload(UpdateInfo info)
+    {
+        if (_downloadingUpdate) return;
+        _downloadingUpdate = true;
+        _updateError = string.Empty;
+        _errorMessage = string.Empty;
+        Interlocked.Exchange(ref _updateDownloadedBytes, 0);
+        Interlocked.Exchange(ref _updateTotalBytes, info.AssetSizeBytes);
+
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        var ct = _updateCts.Token;
+
+        var progress = new ActionProgress<(long Downloaded, long Total)>(p =>
+        {
+            Interlocked.Exchange(ref _updateDownloadedBytes, p.Downloaded);
+            if (p.Total > 0)
+                Interlocked.Exchange(ref _updateTotalBytes, p.Total);
+        });
+
+        Task.Run(() => AppUpdater.DownloadInstallerAsync(info, progress, ct), ct).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully)
+            {
+                SetStatus(L10n.UpdateLaunchingInstaller);
+                Interlocked.Exchange(ref _pendingInstallerPath, t.Result);
+            }
+            else if (t.IsCanceled || t.Exception?.GetBaseException() is OperationCanceledException)
+            {
+                _downloadingUpdate = false;
+                SetStatus(L10n.UpdateCancelled);
+            }
+            else
+            {
+                _downloadingUpdate = false;
+                string errMsg = t.Exception?.GetBaseException().Message ?? "Unknown error";
+                _updateError = L10n.UpdateDownloadFailed(errMsg);
+                _errorMessage = _updateError;
+            }
+        });
     }
 
     private void SyncPresetIndicesFromSettings()
     {
-        _resPresetIndex = 4;
-        for (int i = 0; i < 4; i++)
+        _resPresetIndex = FixedResPresets.Length; // Custom
+        for (int i = 0; i < FixedResPresets.Length; i++)
         {
-            if (ResPresets[i].W == _settings.VideoWidth && ResPresets[i].H == _settings.VideoHeight)
+            if (FixedResPresets[i].W == _settings.VideoWidth && FixedResPresets[i].H == _settings.VideoHeight)
             {
                 _resPresetIndex = i;
                 break;
@@ -146,7 +281,7 @@ public sealed class LauncherApp : IDisposable
     {
         if (_libraryLoading) return;
         _libraryLoading = true;
-        _statusMessage = "Сканирую библиотеку osu!...";
+        SetStatus(L10n.StatusScanningLibrary);
         Task.Run(() =>
         {
             var lib = new OsuLibrary();
@@ -159,7 +294,9 @@ public sealed class LauncherApp : IDisposable
             if (t.IsCompletedSuccessfully)
             {
                 _library = t.Result;
-                _statusMessage = $"Библиотека готова: {_library.Replays.Count} реплеев · {_library.Skins.Count} скинов · {_library.BeatmapIndex.Count:N0} карт";
+                SetStatus(
+                    L10n.StatusLibraryReady(_library.Replays.Count, _library.Skins.Count, _library.BeatmapIndex.Count),
+                    isLibraryReady: true);
                 if (string.IsNullOrEmpty(_settings.SelectedSkin) && _library.Skins.Count > 0)
                 {
                     string? defSkin = AppSettings.GetUserDefaultSkin();
@@ -173,7 +310,7 @@ public sealed class LauncherApp : IDisposable
             }
             else
             {
-                _errorMessage = t.Exception?.GetBaseException().Message ?? "Ошибка загрузки osu!";
+                _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.ErrLibraryLoad;
             }
         });
     }
@@ -197,13 +334,13 @@ public sealed class LauncherApp : IDisposable
                 var replay = ReplayParser.ParseFile(path);
                 if (replay.GameMode != 0)
                 {
-                    _errorMessage = "Поддерживается только режим osu!standard.";
+                    _errorMessage = L10n.ErrOnlyStandard;
                     return;
                 }
                 _selectedReplay = replay;
                 _selectedReplayIndex = -1;
                 ResolveSelectedReplayBeatmap();
-                _statusMessage = $"Загружен реплей: {Path.GetFileName(path)}";
+                SetStatus(L10n.StatusReplayLoaded(Path.GetFileName(path)));
             }
             else if (ext == ".osz")
             {
@@ -211,7 +348,7 @@ public sealed class LauncherApp : IDisposable
                 var maps = BeatmapParser.ExtractAndParseOsz(path, cacheRoot);
                 foreach (var m in maps)
                     _droppedBeatmapsByMd5[m.Md5Hash] = m.FilePath;
-                _statusMessage = $"Распакован .osz: {maps.Count} сложностей.";
+                SetStatus(L10n.StatusOszExtracted(maps.Count));
                 if (_selectedReplay != null)
                     ResolveSelectedReplayBeatmap();
             }
@@ -219,14 +356,14 @@ public sealed class LauncherApp : IDisposable
             {
                 var m = BeatmapParser.ParseFile(path);
                 _droppedBeatmapsByMd5[m.Md5Hash] = m.FilePath;
-                _statusMessage = $"Загружена карта: {m.DisplayTitle}";
+                SetStatus(L10n.StatusBeatmapLoaded(m.DisplayTitle));
                 if (_selectedReplay != null)
                     ResolveSelectedReplayBeatmap();
             }
         }
         catch (Exception ex)
         {
-            _errorMessage = $"Ошибка чтения файла: {ex.Message}";
+            _errorMessage = L10n.ErrFileRead(ex.Message);
         }
     }
 
@@ -262,7 +399,7 @@ public sealed class LauncherApp : IDisposable
             if (libPath != null && _library.BeatmapIndex.TryGetValue(md5, out var entry))
                 _selectedReplayTitle = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
             else
-                _selectedReplayTitle = $"Карта не найдена (MD5: {md5})";
+                _selectedReplayTitle = L10n.BeatmapNotFoundMd5(md5);
         }
         QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
         UpdateDefaultOutputName();
@@ -327,7 +464,7 @@ public sealed class LauncherApp : IDisposable
 
         int w = Math.Max(1, _window.Size.X);
         int h = Math.Max(1, _window.Size.Y);
-        if (mouse.Position.Y >= h - 24f)
+        if (mouse.Position.Y >= h - UiTheme.S(24f))
         {
             double frac = Math.Clamp(mouse.Position.X / w, 0.0, 1.0);
             double targetMs = _activeSession.Audio.StartBeatmapMs +
@@ -370,22 +507,22 @@ public sealed class LauncherApp : IDisposable
 
     private void DrawPreviewControlsOverlay()
     {
-        ImGui.SetNextWindowPos(new Vector2(16, 16), ImGuiCond.Always);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 10f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12, 8));
+        ImGui.SetNextWindowPos(UiTheme.S(16f, 16f), ImGuiCond.Always);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, UiTheme.S(10f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, UiTheme.S(12f, 8f));
         ImGui.PushStyleColor(ImGuiCol.WindowBg, UiTheme.Hex(0x11141E, 0.78f));
         ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.BorderSubtle);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1f);
 
         ImGui.Begin("##PreviewBar", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings);
-        if (ImGui.Button("<- Меню (Esc)"))
+        if (ImGui.Button(L10n.PreviewBackToMenu))
             ExitPreview();
         ImGui.SameLine();
-        if (_previewPlayer != null && UiTheme.SecondaryButton(_previewPlayer.IsPlaying ? "Пауза (Space)" : "Играть (Space)", new Vector2(0, 0)))
+        if (_previewPlayer != null && UiTheme.SecondaryButton(_previewPlayer.IsPlaying ? L10n.PreviewPause : L10n.PreviewPlay, Vector2.Zero))
             _previewPlayer.TogglePause();
         ImGui.SameLine();
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(UiTheme.TextSecondary, "  <- / -> : ±5с   |   Клик по полосе внизу: перемотка");
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.PreviewHint);
         ImGui.End();
 
         ImGui.PopStyleColor(2);
@@ -398,23 +535,34 @@ public sealed class LauncherApp : IDisposable
         ImGui.SetNextWindowPos(Vector2.Zero);
         ImGui.SetNextWindowSize(io.DisplaySize);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        ImGui.Begin("##Root", ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        ImGui.Begin(
+            "##Root",
+            ImGuiWindowFlags.NoTitleBar |
+            ImGuiWindowFlags.NoResize |
+            ImGuiWindowFlags.NoMove |
+            ImGuiWindowFlags.NoCollapse |
+            ImGuiWindowFlags.NoScrollbar |
+            ImGuiWindowFlags.NoScrollWithMouse);
         ImGui.PopStyleVar();
 
-        const float sidebarW = 228f;
-        const float footerH = 74f;
-        float mainH = MathF.Max(100f, io.DisplaySize.Y - footerH);
+        float sidebarW = UiTheme.S(236f);
+        float footerH = UiTheme.S(74f);
+        float mainH = MathF.Max(UiTheme.S(100f), io.DisplaySize.Y - footerH);
 
         // --- LEFT SIDEBAR ---
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.BgSidebar);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(16, 20));
-        ImGui.BeginChild("##Sidebar", new Vector2(sidebarW, io.DisplaySize.Y), ImGuiChildFlags.AlwaysUseWindowPadding, ImGuiWindowFlags.NoScrollbar);
-        DrawSidebar(sidebarW, io.DisplaySize.Y);
-        ImGui.EndChild();
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, UiTheme.S(16f, 20f));
+        ImGui.BeginChild(
+            "##Sidebar",
+            new Vector2(sidebarW, io.DisplaySize.Y),
+            ImGuiChildFlags.AlwaysUseWindowPadding,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         ImGui.PopStyleVar(3);
         ImGui.PopStyleColor();
+        DrawSidebar(sidebarW, io.DisplaySize.Y);
+        ImGui.EndChild();
 
         // Subtle vertical divider between sidebar and main content
         var dl = ImGui.GetWindowDrawList();
@@ -425,8 +573,12 @@ public sealed class LauncherApp : IDisposable
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.BgWindow);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(22, 18));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, UiTheme.S(22f, 18f));
         ImGui.BeginChild("##MainContent", new Vector2(io.DisplaySize.X - sidebarW - 1f, mainH), ImGuiChildFlags.AlwaysUseWindowPadding);
+        ImGui.PopStyleVar(3);
+        ImGui.PopStyleColor();
+
+        DrawUpdateBanner();
 
         switch (_activeSection)
         {
@@ -437,8 +589,6 @@ public sealed class LauncherApp : IDisposable
         }
 
         ImGui.EndChild();
-        ImGui.PopStyleVar(3);
-        ImGui.PopStyleColor();
 
         // --- BOTTOM FOOTER ---
         ImGui.SetCursorPos(new Vector2(sidebarW + 1f, mainH));
@@ -446,12 +596,16 @@ public sealed class LauncherApp : IDisposable
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.Hex(0x131620));
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(22, 14));
-        ImGui.BeginChild("##Footer", new Vector2(io.DisplaySize.X - sidebarW - 1f, footerH), ImGuiChildFlags.AlwaysUseWindowPadding, ImGuiWindowFlags.NoScrollbar);
-        DrawFooter();
-        ImGui.EndChild();
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, UiTheme.S(22f, 14f));
+        ImGui.BeginChild(
+            "##Footer",
+            new Vector2(io.DisplaySize.X - sidebarW - 1f, footerH),
+            ImGuiChildFlags.AlwaysUseWindowPadding,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         ImGui.PopStyleVar(3);
         ImGui.PopStyleColor();
+        DrawFooter();
+        ImGui.EndChild();
 
         ImGui.End();
 
@@ -459,78 +613,182 @@ public sealed class LauncherApp : IDisposable
             DrawExportModal();
     }
 
+    private void DrawUpdateBanner()
+    {
+        var update = _availableUpdate;
+        if (update == null || _updateDismissed) return;
+
+        ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.AccentCyan with { W = 0.65f });
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.Hex(0x162033));
+        UiTheme.BeginAutoCard("##UpdateBanner", -1f, padding: 12f);
+
+        if (!_downloadingUpdate)
+        {
+            float availW = ImGui.GetContentRegionAvail().X;
+            float btnUpdateW = UiTheme.S(118f);
+            float btnNotesW = UiTheme.S(108f);
+            float btnDismissW = UiTheme.S(32f);
+            float btnH = UiTheme.S(30f);
+            float spacing = ImGui.GetStyle().ItemSpacing.X;
+            float rightControlsW = btnUpdateW + btnNotesW + btnDismissW + spacing * 2f;
+
+            ImGui.AlignTextToFramePadding();
+            UiTheme.Text(UiTheme.AccentCyanHover, L10n.UpdateAvailable(update.VersionTag));
+
+            float nextX = MathF.Max(ImGui.GetCursorPosX(), availW - rightControlsW + ImGui.GetStyle().WindowPadding.X);
+            ImGui.SameLine();
+            if (ImGui.GetCursorPosX() < nextX)
+                ImGui.SetCursorPosX(nextX);
+
+            if (UiTheme.PrimaryButton($"{L10n.BtnUpdateNow}##UpdateNow", new Vector2(btnUpdateW, btnH)))
+                StartUpdateDownload(update);
+
+            ImGui.SameLine();
+            if (UiTheme.SecondaryButton($"{L10n.BtnWhatsNew}##WhatsNew", new Vector2(btnNotesW, btnH)))
+            {
+                if (!string.IsNullOrWhiteSpace(update.HtmlUrl))
+                {
+                    try { Process.Start(new ProcessStartInfo(update.HtmlUrl) { UseShellExecute = true }); }
+                    catch { }
+                }
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("×##DismissUpdate", new Vector2(btnDismissW, btnH)))
+                _updateDismissed = true;
+
+            if (!string.IsNullOrEmpty(_updateError))
+            {
+                ImGui.Spacing();
+                UiTheme.Text(UiTheme.AccentRed, _updateError);
+            }
+        }
+        else
+        {
+            long dl = Interlocked.Read(ref _updateDownloadedBytes);
+            long tot = Interlocked.Read(ref _updateTotalBytes);
+            double dlMb = dl / (1024.0 * 1024.0);
+            double totMb = tot / (1024.0 * 1024.0);
+            float frac = tot > 0 ? Math.Clamp((float)((double)dl / tot), 0f, 1f) : 0f;
+            string overlay = tot > 0
+                ? L10n.UpdateDownloadingProgress(update.VersionTag, frac * 100.0, dlMb, totMb)
+                : L10n.UpdateDownloadingIndeterminate(update.VersionTag, dlMb);
+
+            float cancelW = UiTheme.S(96f);
+            float barH = UiTheme.S(26f);
+            float barW = MathF.Max(UiTheme.S(160f), ImGui.GetContentRegionAvail().X - cancelW - ImGui.GetStyle().ItemSpacing.X);
+            ImGui.ProgressBar(frac, new Vector2(barW, barH), overlay);
+            ImGui.SameLine();
+            if (ImGui.Button($"{L10n.BtnCancel}##CancelUpdate", new Vector2(cancelW, barH)))
+                _updateCts?.Cancel();
+        }
+
+        UiTheme.EndCard();
+        ImGui.PopStyleColor(2);
+        ImGui.Spacing();
+    }
+
     private void DrawSidebar(float sidebarW, float totalH)
     {
         // Brand Header with osu!-inspired circle emblem
         var dl = ImGui.GetWindowDrawList();
         var p = ImGui.GetCursorScreenPos();
-        var center = new Vector2(p.X + 16, p.Y + 16);
-        dl.AddCircleFilled(center, 14f, UiTheme.Col32(UiTheme.AccentPink));
-        dl.AddCircle(center, 14f, UiTheme.Col32(Vector4.One), 32, 2.2f);
-        dl.AddCircleFilled(center, 5f, UiTheme.Col32(Vector4.One));
+        var center = new Vector2(p.X + UiTheme.S(16f), p.Y + UiTheme.S(16f));
+        dl.AddCircleFilled(center, UiTheme.S(14f), UiTheme.Col32(UiTheme.AccentPink));
+        dl.AddCircle(center, UiTheme.S(14f), UiTheme.Col32(Vector4.One), 32, MathF.Max(1.8f, UiTheme.S(2.2f)));
+        dl.AddCircleFilled(center, UiTheme.S(5f), UiTheme.Col32(Vector4.One));
 
-        ImGui.SetCursorPos(new Vector2(54, 18));
+        ImGui.SetCursorPos(UiTheme.S(54f, 18f));
         if (_fonts != null) ImGui.PushFont(_fonts.Title);
         ImGui.TextColored(UiTheme.TextPrimary, "OsuRender");
         if (_fonts != null) ImGui.PopFont();
 
-        ImGui.SetCursorPos(new Vector2(54, 44));
+        ImGui.SetCursorPos(UiTheme.S(54f, 46f));
         ImGui.TextColored(UiTheme.TextMuted, "osu!standard · OpenGL");
 
-        ImGui.SetCursorPosY(82);
+        ImGui.SetCursorPosY(UiTheme.S(84f));
         ImGui.Separator();
         ImGui.Spacing();
 
-        ImGui.TextColored(UiTheme.TextMuted, "НАВИГАЦИЯ");
+        ImGui.TextColored(UiTheme.TextMuted, L10n.NavHeader);
         ImGui.Spacing();
 
-        if (UiTheme.NavItem("Реплеи и карты", _activeSection == NavSection.Replays))
+        if (UiTheme.NavItem($"{L10n.NavReplays}##NavReplays", _activeSection == NavSection.Replays))
             _activeSection = NavSection.Replays;
-        if (UiTheme.NavItem("Скин", _activeSection == NavSection.Skin))
+        if (UiTheme.NavItem($"{L10n.NavSkin}##NavSkin", _activeSection == NavSection.Skin))
             _activeSection = NavSection.Skin;
-        if (UiTheme.NavItem("Видео и кодек", _activeSection == NavSection.Video))
+        if (UiTheme.NavItem($"{L10n.NavVideo}##NavVideo", _activeSection == NavSection.Video))
             _activeSection = NavSection.Video;
-        if (UiTheme.NavItem("Вид, звук и HUD", _activeSection == NavSection.Visuals))
+        if (UiTheme.NavItem($"{L10n.NavVisuals}##NavVisuals", _activeSection == NavSection.Visuals))
             _activeSection = NavSection.Visuals;
 
-        // Bottom summary card inside sidebar
-        float summaryH = 182f;
-        float bottomY = MathF.Max(ImGui.GetCursorPosY() + 16f, totalH - summaryH - 18f);
+        // Bottom block inside sidebar: preset card + version/updates + EN/RU toggle
+        float summaryH = UiTheme.S(172f);
+        float bottomControlsH = UiTheme.S(76f);
+        float bottomBlockH = summaryH + bottomControlsH;
+        float bottomY = MathF.Max(ImGui.GetCursorPosY() + UiTheme.S(14f), totalH - bottomBlockH - UiTheme.S(16f));
         ImGui.SetCursorPosY(bottomY);
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.BgCard);
         UiTheme.BeginCard("##SidebarSummary", new Vector2(-1, summaryH), padding: 12f);
-        UiTheme.Text(UiTheme.TextMuted, "ТЕКУЩИЙ ПРЕСЕТ");
+        UiTheme.Text(UiTheme.TextMuted, L10n.PresetHeader);
         ImGui.Spacing();
         UiTheme.Text(UiTheme.TextPrimary, $"{_settings.VideoWidth}×{_settings.VideoHeight} · {_settings.Fps} FPS");
-        string codecShort = _settings.Codec switch
-        {
-            VideoCodecType.H264Nvenc => "NVENC H.264",
-            VideoCodecType.HevcNvenc => "NVENC HEVC",
-            VideoCodecType.LibX264 => "CPU x264",
-            _ => "Авто (NVENC)"
-        };
-        UiTheme.Text(UiTheme.AccentCyan, $"{codecShort} · CQ {_settings.Quality}");
-        UiTheme.Text(UiTheme.TextSecondary, $"Фон {_settings.BackgroundDim * 100:0}% · {_settings.MusicVolume * 100:0}% / {_settings.HitsoundVolume * 100:0}%");
+        UiTheme.Text(UiTheme.AccentCyan, $"{L10n.CodecShort(_settings.Codec)} · CQ {_settings.Quality}");
+        UiTheme.Text(UiTheme.TextSecondary, L10n.PresetBgAudio(_settings.BackgroundDim * 100f, _settings.MusicVolume * 100f, _settings.HitsoundVolume * 100f));
         ImGui.Spacing();
-        if (ImGui.Button("Сохранить по умолч.", new Vector2(-1, 28f)))
+        if (ImGui.Button($"{L10n.BtnSaveDefaultShort}##SidebarSaveDef", new Vector2(-1, UiTheme.S(28f))))
         {
             SaveAllAsDefaults();
         }
         UiTheme.EndCard();
         ImGui.PopStyleColor();
+
+        ImGui.Spacing();
+
+        // Version + Check updates row
+        float availW = ImGui.GetContentRegionAvail().X;
+        ImGui.AlignTextToFramePadding();
+        UiTheme.Text(UiTheme.TextMuted, $"v{Program.CurrentVersion}");
+        ImGui.SameLine();
+        float checkW = MathF.Max(UiTheme.S(110f), availW - UiTheme.S(56f));
+        float curX = ImGui.GetCursorPosX();
+        float targetX = ImGui.GetStyle().WindowPadding.X + availW - checkW;
+        if (targetX > curX) ImGui.SetCursorPosX(targetX);
+
+        ImGui.BeginDisabled(_checkingUpdates || _downloadingUpdate);
+        string checkLabel = _checkingUpdates ? L10n.BtnCheckingUpdates : L10n.BtnCheckUpdates;
+        if (ImGui.Button($"{checkLabel}##CheckUpdates", new Vector2(checkW, UiTheme.S(26f))))
+            StartUpdateCheck(manual: true);
+        ImGui.EndDisabled();
+
+        // Compact EN | RU toggle row
+        float langGap = UiTheme.S(6f);
+        float langBtnW = (availW - langGap) * 0.5f;
+        bool isRu = L10n.IsRussian;
+        if (UiTheme.ChipButton("EN##LangEn", !isRu, width: langBtnW / UiTheme.Scale, height: 26f))
+            SwitchLanguage("en");
+        ImGui.SameLine(0f, langGap);
+        if (UiTheme.ChipButton("RU##LangRu", isRu, width: langBtnW / UiTheme.Scale, height: 26f))
+            SwitchLanguage("ru");
     }
 
     private void DrawFooter()
     {
         float availW = ImGui.GetContentRegionAvail().X;
-        const float btnW = 172f;
-        const float btnH = 42f;
-        float rightBtnsW = btnW * 2 + 12f;
+        float btnW = UiTheme.S(172f);
+        float btnH = UiTheme.S(42f);
+        float rightBtnsW = btnW * 2f + UiTheme.S(12f);
 
         // Left status / error text
-        ImGui.BeginChild("##FooterStatus", new Vector2(MathF.Max(100f, availW - rightBtnsW - 16f), 46f), ImGuiChildFlags.None, ImGuiWindowFlags.NoScrollbar);
-        ImGui.SetCursorPosY(11f);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, Vector4.Zero);
+        ImGui.BeginChild(
+            "##FooterStatus",
+            new Vector2(MathF.Max(UiTheme.S(100f), availW - rightBtnsW - UiTheme.S(16f)), UiTheme.S(46f)),
+            ImGuiChildFlags.None,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        ImGui.PopStyleColor();
+        ImGui.SetCursorPosY(UiTheme.S(11f));
         if (_mode == AppMode.Preparing)
             ImGui.TextColored(UiTheme.AccentCyan, _prepareStatus);
         else if (!string.IsNullOrEmpty(_errorMessage))
@@ -542,25 +800,25 @@ public sealed class LauncherApp : IDisposable
         ImGui.SameLine();
         bool canRun = _selectedReplay != null && !string.IsNullOrEmpty(_selectedReplayBeatmapPath) && File.Exists(_selectedReplayBeatmapPath) && _mode == AppMode.Launcher;
         ImGui.BeginDisabled(!canRun);
-        if (UiTheme.SecondaryButton("Предпросмотр", new Vector2(btnW, btnH)))
+        if (UiTheme.SecondaryButton($"{L10n.BtnPreview}##FooterPreview", new Vector2(btnW, btnH)))
             StartSessionAsync(export: false);
         ImGui.SameLine();
-        if (UiTheme.PrimaryButton("Рендер в MP4", new Vector2(btnW, btnH)))
+        if (UiTheme.PrimaryButton($"{L10n.BtnRenderMp4}##FooterRender", new Vector2(btnW, btnH)))
             StartSessionAsync(export: true);
         ImGui.EndDisabled();
     }
 
     private void DrawReplaySection()
     {
-        // Top card: osu! path + file pickers + drag&drop hint
-        UiTheme.BeginCard("##SourceCard", new Vector2(-1, 114f), padding: 14f);
+        // Top card: osu! path + file pickers + drag&drop hint (auto-resized, never scrolls)
+        UiTheme.BeginAutoCard("##SourceCard", -1f, padding: 14f);
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(UiTheme.TextSecondary, "Папка osu!:");
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelOsuFolder);
         ImGui.SameLine();
-        ImGui.SetNextItemWidth(MathF.Max(220f, ImGui.GetContentRegionAvail().X - 210f));
+        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(220f), ImGui.GetContentRegionAvail().X - UiTheme.S(212f)));
         ImGui.InputText("##OsuPath", ref _osuPathInput, 512);
         ImGui.SameLine();
-        if (ImGui.Button("Обзор...", new Vector2(92, 0)))
+        if (ImGui.Button($"{L10n.BtnBrowse}##BrowseOsu", new Vector2(UiTheme.S(92f), 0)))
         {
             using var dlg = new FolderBrowserDialog { SelectedPath = _osuPathInput };
             if (dlg.ShowDialog() == DialogResult.OK)
@@ -572,7 +830,7 @@ public sealed class LauncherApp : IDisposable
             }
         }
         ImGui.SameLine();
-        if (ImGui.Button("Обновить", new Vector2(96, 0)))
+        if (ImGui.Button($"{L10n.BtnRefresh}##RefreshLib", new Vector2(UiTheme.S(96f), 0)))
         {
             _settings.OsuPath = _osuPathInput;
             _settings.Save();
@@ -580,34 +838,34 @@ public sealed class LauncherApp : IDisposable
         }
 
         ImGui.Spacing();
-        if (ImGui.Button("Открыть .osr..."))
+        if (ImGui.Button($"{L10n.BtnOpenOsr}##OpenOsr"))
         {
-            using var dlg = new OpenFileDialog { Filter = "osu! Replay (*.osr)|*.osr" };
+            using var dlg = new OpenFileDialog { Filter = L10n.DialogFilterOsr };
             if (dlg.ShowDialog() == DialogResult.OK)
                 HandleOpenedFile(dlg.FileName);
         }
         ImGui.SameLine();
-        if (ImGui.Button("Открыть .osz / .osu..."))
+        if (ImGui.Button($"{L10n.BtnOpenOszOsu}##OpenBeatmap"))
         {
-            using var dlg = new OpenFileDialog { Filter = "osu! Beatmap (*.osz;*.osu)|*.osz;*.osu" };
+            using var dlg = new OpenFileDialog { Filter = L10n.DialogFilterBeatmap };
             if (dlg.ShowDialog() == DialogResult.OK)
                 HandleOpenedFile(dlg.FileName);
         }
         ImGui.SameLine();
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(UiTheme.TextMuted, "   Перетащите .osr / .osz / .osu прямо в окно программы");
+        ImGui.TextColored(UiTheme.TextMuted, $"   {L10n.DragDropHint}");
         UiTheme.EndCard();
 
         ImGui.Spacing();
 
         // Two-column area: Left replay list, Right detail card with beatmap cover
-        float remainH = ImGui.GetContentRegionAvail().Y;
+        float remainH = MathF.Max(UiTheme.S(240f), ImGui.GetContentRegionAvail().Y);
         float leftW = ImGui.GetContentRegionAvail().X * 0.58f;
 
         // Left: Search + Replay List card
         UiTheme.BeginCard("##ReplayListCard", new Vector2(leftW, remainH), padding: 14f);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##Filter", "Поиск по названию карты, игроку или модам...", ref _replayFilter, 128);
+        ImGui.InputTextWithHint("##Filter", L10n.SearchReplaysHint, ref _replayFilter, 128);
         ImGui.Spacing();
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, Vector4.Zero);
@@ -615,15 +873,20 @@ public sealed class LauncherApp : IDisposable
         ImGui.BeginChild("##ReplayScroll", new Vector2(-1, -1), ImGuiChildFlags.None);
         if (_libraryLoading)
         {
-            ImGui.TextColored(UiTheme.TextSecondary, "Загрузка списка реплеев...");
+            ImGui.TextColored(UiTheme.TextSecondary, L10n.LoadingReplays);
         }
         else if (_library.Replays.Count == 0)
         {
-            ImGui.TextColored(UiTheme.TextMuted, "В папке Replays пока нет .osr файлов.");
+            ImGui.TextColored(UiTheme.TextMuted, L10n.NoReplaysFound);
         }
         else
         {
             var dl = ImGui.GetWindowDrawList();
+            float rowH = UiTheme.S(50f);
+            float rowRounding = UiTheme.S(7f);
+            float selBarW = MathF.Max(3f, UiTheme.S(3.5f));
+            float selBarInset = UiTheme.S(7f);
+
             for (int i = 0; i < _library.Replays.Count; i++)
             {
                 var r = _library.Replays[i];
@@ -638,7 +901,6 @@ public sealed class LauncherApp : IDisposable
                 bool selected = i == _selectedReplayIndex;
                 var rowPos = ImGui.GetCursorScreenPos();
                 float rowW = ImGui.GetContentRegionAvail().X;
-                const float rowH = 50f;
 
                 ImGui.PushID(i);
                 bool clicked = ImGui.InvisibleButton("##Row", new Vector2(rowW, rowH));
@@ -650,12 +912,15 @@ public sealed class LauncherApp : IDisposable
                 var rowBg = selected ? UiTheme.AccentPink with { W = 0.16f }
                     : hovered ? UiTheme.BgCardHover
                     : UiTheme.Hex(0x161A25, 0.75f);
-                dl.AddRectFilled(rowPos, rowPos + new Vector2(rowW, rowH), UiTheme.Col32(rowBg), 7f);
+                dl.AddRectFilled(rowPos, rowPos + new Vector2(rowW, rowH), UiTheme.Col32(rowBg), rowRounding);
 
                 if (selected)
                 {
-                    dl.AddRectFilled(rowPos + new Vector2(0, 7), rowPos + new Vector2(3.5f, rowH - 7),
-                        UiTheme.Col32(UiTheme.AccentPink), 2f);
+                    dl.AddRectFilled(
+                        rowPos + new Vector2(0, selBarInset),
+                        rowPos + new Vector2(selBarW, rowH - selBarInset),
+                        UiTheme.Col32(UiTheme.AccentPink),
+                        UiTheme.S(2f));
                 }
 
                 // Title (clipped cleanly)
@@ -663,26 +928,26 @@ public sealed class LauncherApp : IDisposable
                 string accStr = $"{r.Accuracy:0.00}%";
                 var accSz = ImGui.CalcTextSize(accStr);
                 var modSz = ImGui.CalcTextSize(modsStr);
-                float badgeW = modSz.X + 14f;
+                float badgeW = modSz.X + UiTheme.S(14f);
 
                 // Right-aligned acc + mod pill
-                float rightX = rowPos.X + rowW - 10f;
-                dl.AddText(new Vector2(rightX - accSz.X, rowPos.Y + 8f), UiTheme.Col32(UiTheme.TextPrimary), accStr);
+                float rightX = rowPos.X + rowW - UiTheme.S(10f);
+                dl.AddText(new Vector2(rightX - accSz.X, rowPos.Y + UiTheme.S(8f)), UiTheme.Col32(UiTheme.TextPrimary), accStr);
 
                 Vector4 modCol = modsStr == "NM" ? UiTheme.TextMuted : UiTheme.AccentCyan;
-                var modRectMin = new Vector2(rightX - badgeW, rowPos.Y + 26f);
-                var modRectMax = new Vector2(rightX, rowPos.Y + 43f);
-                dl.AddRectFilled(modRectMin, modRectMax, UiTheme.Col32(modCol with { W = 0.18f }), 4f);
-                dl.AddText(new Vector2(modRectMin.X + 7f, modRectMin.Y + 1f), UiTheme.Col32(modCol), modsStr);
+                var modRectMin = new Vector2(rightX - badgeW, rowPos.Y + UiTheme.S(26f));
+                var modRectMax = new Vector2(rightX, rowPos.Y + UiTheme.S(43f));
+                dl.AddRectFilled(modRectMin, modRectMax, UiTheme.Col32(modCol with { W = 0.18f }), UiTheme.S(4f));
+                dl.AddText(new Vector2(modRectMin.X + UiTheme.S(7f), modRectMin.Y + UiTheme.S(1f)), UiTheme.Col32(modCol), modsStr);
 
                 // Left-aligned clipped map title + player subtitle
-                float maxTextX = rightX - MathF.Max(accSz.X, badgeW) - 14f;
-                dl.PushClipRect(rowPos + new Vector2(12, 0), new Vector2(maxTextX, rowPos.Y + rowH), true);
-                dl.AddText(rowPos + new Vector2(12, 7), UiTheme.Col32(UiTheme.TextPrimary), r.BeatmapTitle);
-                dl.AddText(rowPos + new Vector2(12, 27), UiTheme.Col32(UiTheme.TextSecondary), $"{r.PlayerName}  ·  {r.MaxCombo}x  ·  {r.Timestamp.ToLocalTime():dd.MM.yyyy}");
+                float maxTextX = rightX - MathF.Max(accSz.X, badgeW) - UiTheme.S(14f);
+                dl.PushClipRect(rowPos + new Vector2(UiTheme.S(12f), 0), new Vector2(maxTextX, rowPos.Y + rowH), true);
+                dl.AddText(rowPos + UiTheme.S(12f, 7f), UiTheme.Col32(UiTheme.TextPrimary), r.BeatmapTitle);
+                dl.AddText(rowPos + UiTheme.S(12f, 27f), UiTheme.Col32(UiTheme.TextSecondary), $"{r.PlayerName}  ·  {r.MaxCombo}x  ·  {r.Timestamp.ToLocalTime():dd.MM.yyyy}");
                 dl.PopClipRect();
 
-                ImGui.Dummy(new Vector2(0, 2));
+                ImGui.Dummy(new Vector2(0, UiTheme.S(2f)));
             }
         }
         ImGui.EndChild();
@@ -702,15 +967,17 @@ public sealed class LauncherApp : IDisposable
     {
         if (_selectedReplay == null)
         {
-            ImGui.SetCursorPos(new Vector2(18, 18));
-            ImGui.TextColored(UiTheme.TextMuted, "Выберите реплей слева или перетащите .osr файл в окно.");
+            ImGui.SetCursorPos(UiTheme.S(18f, 18f));
+            ImGui.PushTextWrapPos(ImGui.GetContentRegionAvail().X - UiTheme.S(18f));
+            ImGui.TextColored(UiTheme.TextMuted, L10n.SelectReplayPrompt);
+            ImGui.PopTextWrapPos();
             return;
         }
 
         var dl = ImGui.GetWindowDrawList();
         var cardMin = ImGui.GetCursorScreenPos();
         float cardW = ImGui.GetContentRegionAvail().X;
-        const float bannerH = 148f;
+        float bannerH = UiTheme.S(152f);
 
         // 1. Beatmap Background Banner
         var bannerMax = cardMin + new Vector2(cardW, bannerH);
@@ -732,7 +999,7 @@ public sealed class LauncherApp : IDisposable
                 uv0 = new Vector2(0, crop);
                 uv1 = new Vector2(1, 1f - crop);
             }
-            dl.AddImageRounded((nint)_cardBgTexture.Handle, cardMin, bannerMax, uv0, uv1, UiTheme.Col32(Vector4.One), 10f, ImDrawFlags.RoundCornersTop);
+            dl.AddImageRounded((nint)_cardBgTexture.Handle, cardMin, bannerMax, uv0, uv1, UiTheme.Col32(Vector4.One), UiTheme.S(10f), ImDrawFlags.RoundCornersTop);
         }
         else
         {
@@ -743,41 +1010,43 @@ public sealed class LauncherApp : IDisposable
 
         // Smooth dark gradient over bottom of banner for crisp text legibility
         dl.AddRectFilledMultiColor(
-            cardMin + new Vector2(0, 20), bannerMax,
+            cardMin + new Vector2(0, UiTheme.S(20f)), bannerMax,
             UiTheme.Col32(new Vector4(0.06f, 0.07f, 0.10f, 0.25f)),
             UiTheme.Col32(new Vector4(0.06f, 0.07f, 0.10f, 0.25f)),
             UiTheme.Col32(UiTheme.BgCard with { W = 0.98f }),
             UiTheme.Col32(UiTheme.BgCard with { W = 0.98f }));
 
         // Player & Mods pills in top-left of banner
-        ImGui.SetCursorPos(new Vector2(14, 12));
+        ImGui.SetCursorPos(UiTheme.S(14f, 12f));
         UiTheme.DrawBadge(_selectedReplay.PlayerName, UiTheme.Hex(0x0F1117, 0.80f), UiTheme.TextPrimary);
         ImGui.SameLine();
         string mods = _selectedReplay.Mods.ToShortString();
         UiTheme.DrawBadge(mods, mods == "NM" ? UiTheme.Hex(0x0F1117, 0.72f) : UiTheme.AccentPink with { W = 0.85f }, Vector4.One);
 
-        // Map title anchored near bottom of banner
-        ImGui.SetCursorPos(new Vector2(16, bannerH - 44f));
-        ImGui.PushTextWrapPos(cardW - 16f);
+        // Map title anchored cleanly near bottom of banner
         if (_fonts != null) ImGui.PushFont(_fonts.Heading);
+        var titleSz = ImGui.CalcTextSize(_selectedReplayTitle, false, MathF.Max(UiTheme.S(80f), cardW - UiTheme.S(32f)));
+        float titleY = MathF.Max(UiTheme.S(46f), bannerH - MathF.Min(titleSz.Y, UiTheme.S(52f)) - UiTheme.S(12f));
+        ImGui.SetCursorPos(new Vector2(UiTheme.S(16f), titleY));
+        ImGui.PushTextWrapPos(cardW - UiTheme.S(16f));
         ImGui.TextColored(UiTheme.TextPrimary, _selectedReplayTitle);
-        if (_fonts != null) ImGui.PopFont();
         ImGui.PopTextWrapPos();
+        if (_fonts != null) ImGui.PopFont();
 
         // 2. Card Body Stats
-        ImGui.SetCursorPos(new Vector2(16, bannerH + 12f));
+        ImGui.SetCursorPos(new Vector2(UiTheme.S(16f), bannerH + UiTheme.S(12f)));
         ImGui.BeginGroup();
 
         // Accuracy & Combo highlight row
-        float statW = (cardW - 44f) * 0.5f;
-        DrawStatTile("##AccTile", "ТОЧНОСТЬ", $"{_selectedReplay.Accuracy:0.00}%", UiTheme.AccentCyan, statW);
+        float statW = (cardW - UiTheme.S(44f)) * 0.5f;
+        DrawStatTile("##AccTile", L10n.StatAccuracy, $"{_selectedReplay.Accuracy:0.00}%", UiTheme.AccentCyan, statW);
         ImGui.SameLine();
-        DrawStatTile("##ComboTile", "МАКС. КОМБО", $"{_selectedReplay.MaxCombo}x", UiTheme.AccentPink, statW);
+        DrawStatTile("##ComboTile", L10n.StatMaxCombo, $"{_selectedReplay.MaxCombo}x", UiTheme.AccentPink, statW);
 
         ImGui.Spacing();
 
         // 300 / 100 / 50 / Miss grid
-        float qW = (cardW - 56f) * 0.25f;
+        float qW = (cardW - UiTheme.S(62f)) * 0.25f;
         DrawMiniCountTile("##C300", "300", _selectedReplay.Count300, UiTheme.AccentCyan, qW);
         ImGui.SameLine();
         DrawMiniCountTile("##C100", "100", _selectedReplay.Count100, UiTheme.AccentGreen, qW);
@@ -787,15 +1056,15 @@ public sealed class LauncherApp : IDisposable
         DrawMiniCountTile("##CMiss", "MISS", _selectedReplay.CountMiss, UiTheme.AccentRed, qW);
 
         ImGui.Spacing();
-        ImGui.TextColored(UiTheme.TextSecondary, $"Счёт: {_selectedReplay.TotalScore:N0}");
-        ImGui.TextColored(UiTheme.TextSecondary, $"Дата: {_selectedReplay.Timestamp.ToLocalTime():yyyy-MM-dd HH:mm}");
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelScore(_selectedReplay.TotalScore));
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelDate(_selectedReplay.Timestamp.ToLocalTime()));
         ImGui.Spacing();
 
         bool hasMap = !string.IsNullOrEmpty(_selectedReplayBeatmapPath) && File.Exists(_selectedReplayBeatmapPath);
         if (hasMap)
-            UiTheme.DrawBadge("Карта найдена · готово к рендеру", UiTheme.AccentGreen with { W = 0.16f }, UiTheme.AccentGreen);
+            UiTheme.DrawBadge(L10n.BadgeMapFound, UiTheme.AccentGreen with { W = 0.16f }, UiTheme.AccentGreen);
         else
-            UiTheme.DrawBadge("Карта не найдена · перетащите .osz/.osu", UiTheme.AccentRed with { W = 0.18f }, UiTheme.AccentRed);
+            UiTheme.DrawBadge(L10n.BadgeMapMissing, UiTheme.AccentRed with { W = 0.18f }, UiTheme.AccentRed);
 
         ImGui.EndGroup();
     }
@@ -803,7 +1072,7 @@ public sealed class LauncherApp : IDisposable
     private void DrawStatTile(string id, string label, string value, Vector4 accent, float width)
     {
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.Hex(0x151822));
-        UiTheme.BeginCard(id, new Vector2(width, 68f), padding: 11f);
+        UiTheme.BeginCard(id, new Vector2(width, UiTheme.S(70f)), padding: 11f);
         UiTheme.Text(UiTheme.TextMuted, label);
         if (_fonts != null) ImGui.PushFont(_fonts.Heading);
         UiTheme.Text(accent, value);
@@ -815,7 +1084,7 @@ public sealed class LauncherApp : IDisposable
     private void DrawMiniCountTile(string id, string label, int count, Vector4 color, float width)
     {
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.Hex(0x151822));
-        UiTheme.BeginCard(id, new Vector2(width, 58f), padding: 9f);
+        UiTheme.BeginCard(id, new Vector2(width, UiTheme.S(60f)), padding: 9f);
         UiTheme.Text(color, label);
         UiTheme.Text(UiTheme.TextPrimary, count.ToString());
         UiTheme.EndCard();
@@ -833,18 +1102,18 @@ public sealed class LauncherApp : IDisposable
         _settings.Save();
         _settings.SaveAsUserDefaults();
         RefreshUserDefaultsCache();
-        _statusMessage = "Все текущие настройки (скин, видео, звук, HUD) сохранены как профиль по умолчанию!";
+        SetStatus(L10n.StatusSavedAllDefaults);
     }
 
     private void DrawSkinSection()
     {
-        UiTheme.SectionTitle("Скин osu!", _fonts);
+        UiTheme.SectionTitle(L10n.SkinTitle, _fonts);
 
-        UiTheme.BeginCard("##SkinPickerCard", new Vector2(-1, 192f), padding: 18f);
-        UiTheme.Text(UiTheme.TextSecondary, "Установленный скин из папки Skins:");
+        UiTheme.BeginAutoCard("##SkinPickerCard", -1f, padding: 18f);
+        UiTheme.Text(UiTheme.TextSecondary, L10n.SkinInstalledLabel);
         ImGui.Spacing();
-        ImGui.SetNextItemWidth(460f);
-        string previewSkin = string.IsNullOrEmpty(_settings.SelectedSkin) ? "(не выбран)" : _settings.SelectedSkin;
+        ImGui.SetNextItemWidth(UiTheme.S(460f));
+        string previewSkin = string.IsNullOrEmpty(_settings.SelectedSkin) ? L10n.SkinNoneSelected : _settings.SelectedSkin;
         if (ImGui.BeginCombo("##SkinCombo", previewSkin))
         {
             foreach (var skinName in _library.Skins)
@@ -864,37 +1133,37 @@ public sealed class LauncherApp : IDisposable
                              _settings.SelectedSkin.Equals(_userDefaultSkin, StringComparison.OrdinalIgnoreCase);
         if (isDefaultSkin)
         {
-            UiTheme.DrawBadge("Скин по умолчанию", UiTheme.AccentGreen with { W = 0.16f }, UiTheme.AccentGreen);
+            UiTheme.DrawBadge(L10n.BadgeDefaultSkin, UiTheme.AccentGreen with { W = 0.16f }, UiTheme.AccentGreen);
         }
         else if (!string.IsNullOrEmpty(_settings.SelectedSkin))
         {
-            if (UiTheme.SecondaryButton("Сделать скином по умолчанию", new Vector2(236f, 30f)))
+            if (UiTheme.SecondaryButton($"{L10n.BtnSetDefaultSkin}##SetDefaultSkin", UiTheme.S(236f, 30f)))
             {
                 _settings.SetDefaultSkin(_settings.SelectedSkin);
                 RefreshUserDefaultsCache();
-                _statusMessage = $"Скин по умолчанию сохранён: {_settings.SelectedSkin}";
+                SetStatus(L10n.StatusDefaultSkinSaved(_settings.SelectedSkin));
             }
         }
 
         ImGui.Spacing();
-        UiTheme.Text(UiTheme.TextMuted, $"Найдено скинов: {_library.Skins.Count}. Выбранный скин автоматически запоминается между запусками.");
+        UiTheme.Text(UiTheme.TextMuted, L10n.SkinsFoundNote(_library.Skins.Count));
         if (!string.IsNullOrEmpty(_userDefaultSkin))
-            UiTheme.Text(UiTheme.TextSecondary, $"Сохранённый скин по умолчанию: {_userDefaultSkin}");
+            UiTheme.Text(UiTheme.TextSecondary, L10n.SavedDefaultSkin(_userDefaultSkin));
         UiTheme.EndCard();
 
         ImGui.Spacing();
 
-        UiTheme.BeginCard("##SkinOptionsCard", new Vector2(-1, 126f), padding: 18f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Ресурсы самой карты");
+        UiTheme.BeginAutoCard("##SkinOptionsCard", -1f, padding: 18f);
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.SkinBeatmapResources);
         ImGui.Spacing();
         bool useMapSkin = _settings.UseBeatmapSkin;
-        if (ImGui.Checkbox("Использовать скин карты (если есть в папке карты)", ref useMapSkin))
+        if (ImGui.Checkbox($"{L10n.ChkUseBeatmapSkin}##UseMapSkin", ref useMapSkin))
         {
             _settings.UseBeatmapSkin = useMapSkin;
             _settings.Save();
         }
         bool useMapHs = _settings.UseBeatmapHitsounds;
-        if (ImGui.Checkbox("Использовать хитсаунды карты", ref useMapHs))
+        if (ImGui.Checkbox($"{L10n.ChkUseBeatmapHitsounds}##UseMapHs", ref useMapHs))
         {
             _settings.UseBeatmapHitsounds = useMapHs;
             _settings.Save();
@@ -904,39 +1173,40 @@ public sealed class LauncherApp : IDisposable
 
     private void DrawVideoSection()
     {
-        UiTheme.SectionTitle("Параметры видео и экспорта", _fonts);
+        UiTheme.SectionTitle(L10n.VideoTitle, _fonts);
 
         // Card 1: Resolution & FPS chips
-        UiTheme.BeginCard("##ResFpsCard", new Vector2(-1, _resPresetIndex == 4 ? 228f : 182f), padding: 18f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Разрешение");
+        UiTheme.BeginAutoCard("##ResFpsCard", -1f, padding: 18f);
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelResolution);
         ImGui.Spacing();
-        for (int i = 0; i < ResPresets.Length; i++)
+        for (int i = 0; i <= FixedResPresets.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
-            if (UiTheme.ChipButton(ResPresets[i].Label, _resPresetIndex == i, 108f))
+            string label = i < FixedResPresets.Length ? FixedResPresets[i].Label : $"{L10n.ResCustom}##ResCustom";
+            if (UiTheme.ChipButton(label, _resPresetIndex == i, 108f))
             {
                 _resPresetIndex = i;
-                if (i < 4)
+                if (i < FixedResPresets.Length)
                 {
-                    _settings.VideoWidth = ResPresets[i].W;
-                    _settings.VideoHeight = ResPresets[i].H;
+                    _settings.VideoWidth = FixedResPresets[i].W;
+                    _settings.VideoHeight = FixedResPresets[i].H;
                     _settings.Save();
                 }
             }
         }
-        if (_resPresetIndex == 4)
+        if (_resPresetIndex == FixedResPresets.Length)
         {
             ImGui.Spacing();
             int w = _settings.VideoWidth, h = _settings.VideoHeight;
-            ImGui.SetNextItemWidth(130);
-            if (ImGui.InputInt("Ширина", ref w)) { _settings.VideoWidth = Math.Clamp(w, 320, 7680); _settings.Save(); }
+            ImGui.SetNextItemWidth(UiTheme.S(130f));
+            if (ImGui.InputInt($"{L10n.LabelWidth}##ResW", ref w)) { _settings.VideoWidth = Math.Clamp(w, 320, 7680); _settings.Save(); }
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(130);
-            if (ImGui.InputInt("Высота", ref h)) { _settings.VideoHeight = Math.Clamp(h, 240, 4320); _settings.Save(); }
+            ImGui.SetNextItemWidth(UiTheme.S(130f));
+            if (ImGui.InputInt($"{L10n.LabelHeight}##ResH", ref h)) { _settings.VideoHeight = Math.Clamp(h, 240, 4320); _settings.Save(); }
         }
 
         ImGui.Spacing();
-        ImGui.TextColored(UiTheme.TextSecondary, "Частота кадров (FPS)");
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelFps);
         ImGui.Spacing();
         for (int i = 0; i < FpsPresets.Length; i++)
         {
@@ -953,31 +1223,32 @@ public sealed class LauncherApp : IDisposable
         ImGui.Spacing();
 
         // Card 2: Codec, Quality & Output path
-        UiTheme.BeginCard("##CodecCard", new Vector2(-1, 250f), padding: 18f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Кодек и качество");
+        UiTheme.BeginAutoCard("##CodecCard", -1f, padding: 18f);
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelCodecQuality);
         ImGui.Spacing();
 
-        var codecOptions = new (string Label, VideoCodecType Type)[]
+        var codecOptions = new[]
         {
-            ("Авто (NVENC)", VideoCodecType.AutoNvenc),
-            ("NVENC H.264", VideoCodecType.H264Nvenc),
-            ("NVENC HEVC", VideoCodecType.HevcNvenc),
-            ("CPU x264", VideoCodecType.LibX264)
+            VideoCodecType.AutoNvenc,
+            VideoCodecType.H264Nvenc,
+            VideoCodecType.HevcNvenc,
+            VideoCodecType.LibX264
         };
         for (int i = 0; i < codecOptions.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
-            if (UiTheme.ChipButton(codecOptions[i].Label, _settings.Codec == codecOptions[i].Type, 134f))
+            var cType = codecOptions[i];
+            if (UiTheme.ChipButton($"{L10n.CodecShort(cType)}##Codec_{cType}", _settings.Codec == cType, 136f))
             {
-                _settings.Codec = codecOptions[i].Type;
+                _settings.Codec = cType;
                 _settings.Save();
             }
         }
 
         ImGui.Spacing();
         int cq = _settings.Quality;
-        ImGui.SetNextItemWidth(320f);
-        if (ImGui.SliderInt("Качество CQ/CRF (меньше = выше битрейт)", ref cq, 12, 32))
+        ImGui.SetNextItemWidth(UiTheme.S(320f));
+        if (ImGui.SliderInt($"{L10n.SliderQuality}##Quality", ref cq, 12, 32))
         {
             _settings.Quality = cq;
             _settings.Save();
@@ -985,14 +1256,14 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.Spacing();
         string outDir = _settings.OutputFolder;
-        ImGui.SetNextItemWidth(MathF.Max(260f, ImGui.GetContentRegionAvail().X - 165f));
-        if (ImGui.InputText("Папка", ref outDir, 512))
+        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(175f)));
+        if (ImGui.InputText($"{L10n.LabelOutputFolder}##OutDir", ref outDir, 512))
         {
             _settings.OutputFolder = outDir;
             _settings.Save();
         }
         ImGui.SameLine();
-        if (ImGui.Button("Выбрать...", new Vector2(106, 0)))
+        if (ImGui.Button($"{L10n.BtnChooseFolder}##ChooseOutDir", new Vector2(UiTheme.S(106f), 0)))
         {
             using var dlg = new FolderBrowserDialog { SelectedPath = _settings.OutputFolder };
             if (dlg.ShowDialog() == DialogResult.OK)
@@ -1001,111 +1272,122 @@ public sealed class LauncherApp : IDisposable
                 _settings.Save();
             }
         }
-        ImGui.SetNextItemWidth(MathF.Max(260f, ImGui.GetContentRegionAvail().X - 165f));
-        ImGui.InputText("Файл", ref _outputFileName, 256);
+        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(175f)));
+        ImGui.InputText($"{L10n.LabelOutputFile}##OutFile", ref _outputFileName, 256);
         UiTheme.EndCard();
     }
 
     private void DrawVisualsSection()
     {
-        UiTheme.SectionTitle("Внешний вид, звук и HUD", _fonts);
+        UiTheme.SectionTitle(L10n.VisualsTitle, _fonts);
 
-        float halfW = (ImGui.GetContentRegionAvail().X - 12f) * 0.5f;
+        float halfW = (ImGui.GetContentRegionAvail().X - UiTheme.S(12f)) * 0.5f;
+        float topCardH = UiTheme.S(284f);
 
-        // Top-left card: Playfield visuals
-        UiTheme.BeginCard("##PlayfieldCard", new Vector2(halfW, 206f), padding: 16f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Игровое поле");
+        // Top-left card: Playfield visuals (non-scrolling)
+        UiTheme.BeginCard("##PlayfieldCard", new Vector2(halfW, topCardH), padding: 16f);
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.CardPlayfield);
         ImGui.Spacing();
 
         float dim = _settings.BackgroundDim * 100f;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##Dim", ref dim, 0f, 100f, "Затемнение фона: %.0f%%")) { _settings.BackgroundDim = dim / 100f; _settings.Save(); }
+        if (ImGui.SliderFloat("##Dim", ref dim, 0f, 100f, L10n.SliderBgDim)) { _settings.BackgroundDim = dim / 100f; _settings.Save(); }
 
         float cSz = _settings.CursorSize;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##CursorSz", ref cSz, 0.5f, 2.0f, "Размер курсора: %.2fx")) { _settings.CursorSize = cSz; _settings.Save(); }
+        if (ImGui.SliderFloat("##CursorSz", ref cSz, 0.5f, 2.0f, L10n.SliderCursorSize)) { _settings.CursorSize = cSz; _settings.Save(); }
 
         float trail = _settings.CursorTrailLength;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##Trail", ref trail, 0f, 2.0f, "Длина следа: %.2fx")) { _settings.CursorTrailLength = trail; _settings.Save(); }
+        if (ImGui.SliderFloat("##Trail", ref trail, 0f, 2.0f, L10n.SliderCursorTrail)) { _settings.CursorTrailLength = trail; _settings.Save(); }
 
         bool snake = _settings.SnakingSliders;
-        if (ImGui.Checkbox("Snaking слайдеры", ref snake)) { _settings.SnakingSliders = snake; _settings.Save(); }
+        if (ImGui.Checkbox($"{L10n.ChkSnakingSliders}##Snake", ref snake)) { _settings.SnakingSliders = snake; _settings.Save(); }
         UiTheme.EndCard();
 
         ImGui.SameLine();
 
-        // Top-right card: Audio volumes + Profile defaults
-        UiTheme.BeginCard("##AudioCard", new Vector2(0, 206f), padding: 16f);
-        UiTheme.Text(UiTheme.TextSecondary, "Звук и профиль по умолчанию");
+        // Top-right card: Audio volumes + Profile defaults + Startup update check (non-scrolling)
+        UiTheme.BeginCard("##AudioCard", new Vector2(0, topCardH), padding: 16f);
+        UiTheme.Text(UiTheme.TextSecondary, L10n.CardAudioProfile);
         ImGui.Spacing();
 
         float mus = _settings.MusicVolume * 100f;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##MusicVol", ref mus, 0f, 100f, "Громкость музыки: %.0f%%")) { _settings.MusicVolume = mus / 100f; _settings.Save(); }
+        if (ImGui.SliderFloat("##MusicVol", ref mus, 0f, 100f, L10n.SliderMusicVol)) { _settings.MusicVolume = mus / 100f; _settings.Save(); }
 
         float hs = _settings.HitsoundVolume * 100f;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##HsVol", ref hs, 0f, 100f, "Громкость хитсаундов: %.0f%%")) { _settings.HitsoundVolume = hs / 100f; _settings.Save(); }
+        if (ImGui.SliderFloat("##HsVol", ref hs, 0f, 100f, L10n.SliderHitsoundVol)) { _settings.HitsoundVolume = hs / 100f; _settings.Save(); }
 
         ImGui.Spacing();
-        if (UiTheme.SecondaryButton("Сохранить всё по умолчанию", new Vector2(230f, 30f)))
+        float cardInnerW = ImGui.GetContentRegionAvail().X;
+        float gap = ImGui.GetStyle().ItemSpacing.X;
+        float saveBtnW = MathF.Min(UiTheme.S(236f), (cardInnerW - gap) * 0.60f);
+        float loadBtnW = MathF.Max(UiTheme.S(110f), cardInnerW - saveBtnW - gap);
+
+        if (UiTheme.SecondaryButton($"{L10n.BtnSaveAllDefaults}##SaveAllDef", new Vector2(saveBtnW, UiTheme.S(30f))))
         {
             SaveAllAsDefaults();
         }
         ImGui.SameLine();
         ImGui.BeginDisabled(!_hasUserDefaults);
-        if (ImGui.Button("Загрузить мои", new Vector2(130f, 30f)))
+        if (ImGui.Button($"{L10n.BtnLoadMyDefaults}##LoadMyDef", new Vector2(loadBtnW, UiTheme.S(30f))))
         {
             if (_settings.ApplyUserDefaults())
             {
                 _settings.Save();
+                L10n.SetLanguage(_settings.UiLanguage);
                 SyncPresetIndicesFromSettings();
                 _osuPathInput = _settings.OsuPath;
-                _statusMessage = "Загружены ваши сохранённые настройки по умолчанию.";
+                SetStatus(L10n.StatusLoadedUserDefaults);
             }
         }
         ImGui.EndDisabled();
 
         ImGui.Spacing();
-        if (ImGui.Button("Заводские (90% / 70% / 50%)", new Vector2(230f, 28f)))
+        if (ImGui.Button($"{L10n.BtnFactoryDefaults}##FactoryDef", new Vector2(saveBtnW, UiTheme.S(28f))))
         {
             _settings.ResetToFactoryDefaults();
             _settings.Save();
+            L10n.SetLanguage(_settings.UiLanguage);
             SyncPresetIndicesFromSettings();
-            _statusMessage = "Сброшено к заводским настройкам (фон 90%, музыка 70%, хитсаунды 50%).";
+            SetStatus(L10n.StatusResetFactoryDefaults);
         }
+
+        ImGui.Spacing();
+        CheckboxSetting($"{L10n.ChkCheckUpdatesStartup}##CheckUpdatesStartup", () => _settings.CheckUpdatesOnStartup, v => _settings.CheckUpdatesOnStartup = v);
         UiTheme.EndCard();
 
         ImGui.Spacing();
 
-        // Bottom card: HUD toggles in 2 neat columns
-        UiTheme.BeginCard("##HudCard", new Vector2(-1, 224f), padding: 16f);
-        ImGui.TextColored(UiTheme.TextSecondary, "Элементы HUD");
+        // Bottom card: HUD toggles in 3 neat columns (auto-resized, never scrolls)
+        UiTheme.BeginAutoCard("##HudCard", -1f, padding: 16f);
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.CardHud);
         ImGui.Spacing();
 
-        CheckboxSetting("Показывать HUD целиком", () => _settings.ShowHud, v => _settings.ShowHud = v);
+        CheckboxSetting($"{L10n.ChkShowHud}##ShowHud", () => _settings.ShowHud, v => _settings.ShowHud = v);
         ImGui.Separator();
         ImGui.Spacing();
 
         ImGui.BeginDisabled(!_settings.ShowHud);
-        if (ImGui.BeginTable("##HudGrid", 3, ImGuiTableFlags.None))
+        if (ImGui.BeginTable("##HudGrid", 3, ImGuiTableFlags.SizingStretchSame))
         {
             ImGui.TableNextColumn();
-            CheckboxSetting("Счёт", () => _settings.ShowScore, v => _settings.ShowScore = v);
-            CheckboxSetting("Комбо", () => _settings.ShowCombo, v => _settings.ShowCombo = v);
-            CheckboxSetting("Точность", () => _settings.ShowAccuracy, v => _settings.ShowAccuracy = v);
-            CheckboxSetting("HP-бар", () => _settings.ShowHpBar, v => _settings.ShowHpBar = v);
+            CheckboxSetting($"{L10n.ChkScore}##HudScore", () => _settings.ShowScore, v => _settings.ShowScore = v);
+            CheckboxSetting($"{L10n.ChkCombo}##HudCombo", () => _settings.ShowCombo, v => _settings.ShowCombo = v);
+            CheckboxSetting($"{L10n.ChkAccuracy}##HudAcc", () => _settings.ShowAccuracy, v => _settings.ShowAccuracy = v);
+            CheckboxSetting($"{L10n.ChkHpBar}##HudHp", () => _settings.ShowHpBar, v => _settings.ShowHpBar = v);
 
             ImGui.TableNextColumn();
-            CheckboxSetting("Hit Error Meter", () => _settings.ShowHitError, v => _settings.ShowHitError = v);
-            CheckboxSetting("Нажатия клавиш", () => _settings.ShowKeyOverlay, v => _settings.ShowKeyOverlay = v);
-            CheckboxSetting("Live PP", () => _settings.ShowLivePp, v => _settings.ShowLivePp = v);
+            CheckboxSetting($"{L10n.ChkHitError}##HudHitErr", () => _settings.ShowHitError, v => _settings.ShowHitError = v);
+            CheckboxSetting($"{L10n.ChkKeyOverlay}##HudKeys", () => _settings.ShowKeyOverlay, v => _settings.ShowKeyOverlay = v);
+            CheckboxSetting($"{L10n.ChkLivePp}##HudPp", () => _settings.ShowLivePp, v => _settings.ShowLivePp = v);
 
             ImGui.TableNextColumn();
-            CheckboxSetting("Моды", () => _settings.ShowMods, v => _settings.ShowMods = v);
-            CheckboxSetting("Имя игрока и карты", () => _settings.ShowPlayerName, v => _settings.ShowPlayerName = v);
-            CheckboxSetting("Прогресс-бар", () => _settings.ShowProgressBar, v => _settings.ShowProgressBar = v);
+            CheckboxSetting($"{L10n.ChkMods}##HudMods", () => _settings.ShowMods, v => _settings.ShowMods = v);
+            CheckboxSetting($"{L10n.ChkPlayerName}##HudPlayer", () => _settings.ShowPlayerName, v => _settings.ShowPlayerName = v);
+            CheckboxSetting($"{L10n.ChkProgressBar}##HudProg", () => _settings.ShowProgressBar, v => _settings.ShowProgressBar = v);
 
             ImGui.EndTable();
         }
@@ -1125,24 +1407,25 @@ public sealed class LauncherApp : IDisposable
 
     private void DrawExportModal()
     {
-        ImGui.OpenPopup("Рендер видео");
+        string modalId = $"{L10n.ExportModalTitle}##ExportModal";
+        ImGui.OpenPopup(modalId);
         var center = ImGui.GetMainViewport().GetCenter();
         ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
-        ImGui.SetNextWindowSize(new Vector2(520, 225), ImGuiCond.Appearing);
+        ImGui.SetNextWindowSize(UiTheme.S(520f, 232f), ImGuiCond.Appearing);
         bool open = true;
-        if (ImGui.BeginPopupModal("Рендер видео", ref open, ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove))
+        if (ImGui.BeginPopupModal(modalId, ref open, ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove))
         {
             var exp = _exporter!;
             if (!exp.IsCompleted && !exp.IsCancelled)
             {
-                ImGui.TextColored(UiTheme.TextSecondary, $"Кодек: {exp.CodecUsed}  ·  {exp.Width}×{exp.Height} @ {exp.Fps} FPS");
+                ImGui.TextColored(UiTheme.TextSecondary, L10n.ExportCodecLine(exp.CodecUsed, exp.Width, exp.Height, exp.Fps));
                 ImGui.Spacing();
-                ImGui.ProgressBar((float)exp.Progress, new Vector2(-1, 26),
+                ImGui.ProgressBar((float)exp.Progress, new Vector2(-1, UiTheme.S(26f)),
                     $"{exp.CurrentFrame} / {exp.TotalFrames}  ({exp.Progress * 100:0.0}%)");
                 ImGui.Spacing();
-                ImGui.TextColored(UiTheme.AccentCyan, $"Скорость: {exp.RenderFps:0.0} fps   ·   Осталось: {TimeSpan.FromSeconds(exp.EtaSeconds):mm\\:ss}");
+                ImGui.TextColored(UiTheme.AccentCyan, L10n.ExportSpeedEta(exp.RenderFps, TimeSpan.FromSeconds(exp.EtaSeconds)));
                 ImGui.Spacing();
-                if (ImGui.Button("Отмена", new Vector2(140, 34)))
+                if (ImGui.Button($"{L10n.BtnCancel}##CancelExport", UiTheme.S(140f, 34f)))
                 {
                     exp.Cancel();
                     CleanupExport(deletePartial: true);
@@ -1150,24 +1433,24 @@ public sealed class LauncherApp : IDisposable
             }
             else if (!string.IsNullOrEmpty(exp.ErrorMessage))
             {
-                ImGui.TextColored(UiTheme.AccentRed, $"Ошибка: {exp.ErrorMessage}");
+                ImGui.TextColored(UiTheme.AccentRed, L10n.ExportError(exp.ErrorMessage));
                 ImGui.Spacing();
-                if (ImGui.Button("Закрыть", new Vector2(120, 34)))
+                if (ImGui.Button($"{L10n.BtnClose}##CloseExportErr", UiTheme.S(120f, 34f)))
                     CleanupExport(deletePartial: false);
             }
             else
             {
-                ImGui.TextColored(UiTheme.AccentGreen, $"Готово за {exp.ElapsedSeconds:0.1} с! ({exp.RenderFps:0.1} fps)");
+                ImGui.TextColored(UiTheme.AccentGreen, L10n.ExportDone(exp.ElapsedSeconds, exp.RenderFps));
                 ImGui.Spacing();
                 ImGui.TextWrapped(exp.OutputPath);
                 ImGui.Spacing();
-                if (UiTheme.PrimaryButton("Открыть видео", new Vector2(150, 34)))
+                if (UiTheme.PrimaryButton($"{L10n.BtnOpenVideo}##OpenVideo", UiTheme.S(150f, 34f)))
                     Process.Start(new ProcessStartInfo(exp.OutputPath) { UseShellExecute = true });
                 ImGui.SameLine();
-                if (UiTheme.SecondaryButton("Открыть папку", new Vector2(150, 34)))
+                if (UiTheme.SecondaryButton($"{L10n.BtnOpenFolder}##OpenFolder", UiTheme.S(150f, 34f)))
                     Process.Start("explorer.exe", $"/select,\"{exp.OutputPath}\"");
                 ImGui.SameLine();
-                if (ImGui.Button("Закрыть", new Vector2(110, 34)))
+                if (ImGui.Button($"{L10n.BtnClose}##CloseExportDone", UiTheme.S(110f, 34f)))
                     CleanupExport(deletePartial: false);
             }
             ImGui.EndPopup();
@@ -1179,7 +1462,7 @@ public sealed class LauncherApp : IDisposable
         if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplayBeatmapPath)) return;
         _mode = AppMode.Preparing;
         _pendingActionIsExport = export;
-        _prepareStatus = "Загрузка карты, симуляция попаданий, расчёт PP и сведение звука...";
+        _prepareStatus = L10n.StatusPreparingSession;
         _errorMessage = string.Empty;
 
         var replay = _selectedReplay;
@@ -1215,7 +1498,7 @@ public sealed class LauncherApp : IDisposable
             }
             else
             {
-                _errorMessage = t.Exception?.GetBaseException().Message ?? "Ошибка подготовки сессии";
+                _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.ErrSessionPrepare;
                 _mode = AppMode.Launcher;
             }
         });
@@ -1223,6 +1506,24 @@ public sealed class LauncherApp : IDisposable
 
     public void PumpPendingActivation()
     {
+        // Launch downloaded update installer on main thread and close cleanly
+        string? installerPath = Interlocked.Exchange(ref _pendingInstallerPath, null);
+        if (!string.IsNullOrEmpty(installerPath))
+        {
+            try
+            {
+                AppUpdater.LaunchSilentInstaller(installerPath);
+                _window.Close();
+                return;
+            }
+            catch (Exception ex)
+            {
+                _downloadingUpdate = false;
+                _updateError = L10n.UpdateDownloadFailed(ex.Message);
+                _errorMessage = _updateError;
+            }
+        }
+
         // Upload beatmap cover thumbnail on GL thread when ready
         string? pendingBg;
         lock (this)
@@ -1301,6 +1602,8 @@ public sealed class LauncherApp : IDisposable
 
     public void Dispose()
     {
+        try { _updateCts?.Cancel(); } catch { }
+        _updateCts?.Dispose();
         _cardBgTexture?.Dispose();
         _previewPlayer?.Dispose();
         _exporter?.Dispose();

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.Win32;
 using OsuRender.Core.Beatmaps;
 using OsuRender.Core.Replays;
+using OsuRender.Core.Settings;
 
 namespace OsuRender.Core.Library;
 
@@ -25,54 +26,58 @@ public sealed record ReplayEntry(
 public sealed class OsuLibrary
 {
     public string OsuPath { get; private set; } = string.Empty;
+    public string SongsDirectory { get; private set; } = string.Empty;
     public Dictionary<string, OsuDbBeatmapEntry> BeatmapIndex { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<ReplayEntry> Replays { get; private set; } = new();
     public List<string> Skins { get; private set; } = new();
 
+    public static bool IsValidOsuDir(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return false;
+
+        // Exclude osu!lazer installations (they contain osu!.exe + osu.Game.dll without stable data)
+        if (File.Exists(Path.Combine(dir, "osu.Game.dll")) &&
+            !File.Exists(Path.Combine(dir, "osu!.db")) &&
+            !Directory.Exists(Path.Combine(dir, "Songs")))
+            return false;
+
+        return File.Exists(Path.Combine(dir, "osu!.db")) ||
+               File.Exists(Path.Combine(dir, "osu!.exe")) ||
+               Directory.Exists(Path.Combine(dir, "Songs"));
+    }
+
     public static string DetectOsuPath(string? configuredPath = null)
     {
-        if (!string.IsNullOrWhiteSpace(configuredPath) && Directory.Exists(configuredPath))
-            return configuredPath;
+        // 1. Configured path (only if valid osu! directory)
+        if (IsValidOsuDir(configuredPath))
+            return configuredPath!;
 
+        // 2. Windows Registry (protocol handlers and uninstall entries)
+        string? regDir = TryDetectFromCommandRegistry(Registry.ClassesRoot, @"osu\shell\open\command")
+                      ?? TryDetectFromCommandRegistry(Registry.CurrentUser, @"Software\Classes\osu\shell\open\command")
+                      ?? TryDetectFromUninstallRegistry();
+        if (IsValidOsuDir(regDir))
+            return regDir!;
+
+        // 3. Default %LOCALAPPDATA%\osu! (only if actually populated/valid)
         string localApp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "osu!");
-        if (Directory.Exists(localApp))
+        if (IsValidOsuDir(localApp))
             return localApp;
 
-        // Registry HKCR\osu\shell\open\command
-        try
-        {
-            using var key = Registry.ClassesRoot.OpenSubKey(@"osu\shell\open\command");
-            if (key?.GetValue(null) is string cmd && !string.IsNullOrWhiteSpace(cmd))
-            {
-                string exePath = cmd.Trim();
-                if (exePath.StartsWith('"'))
-                {
-                    int endQ = exePath.IndexOf('"', 1);
-                    if (endQ > 1) exePath = exePath[1..endQ];
-                }
-                else
-                {
-                    int sp = exePath.IndexOf(' ');
-                    if (sp > 0) exePath = exePath[..sp];
-                }
-                string? dir = Path.GetDirectoryName(exePath);
-                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                    return dir;
-            }
-        }
-        catch { }
-
-        // Probe drive roots (e.g. A:\osu!, C:\osu!, D:\osu!)
+        // 4. Probe fixed/removable drives
+        string[] probeSubpaths = { "osu!", @"Games\osu!", @"Program Files\osu!", @"Program Files (x86)\osu!" };
         foreach (var drive in DriveInfo.GetDrives())
         {
-            if (drive.DriveType is DriveType.CDRom or DriveType.Unknown) continue;
+            if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable))
+                continue;
             try
             {
-                foreach (var sub in new[] { "osu!", @"Games\osu!" })
+                if (!drive.IsReady) continue;
+                foreach (var sub in probeSubpaths)
                 {
                     string candidate = Path.Combine(drive.RootDirectory.FullName, sub);
-                    if (Directory.Exists(candidate) &&
-                        (Directory.Exists(Path.Combine(candidate, "Songs")) || File.Exists(Path.Combine(candidate, "osu!.db"))))
+                    if (IsValidOsuDir(candidate))
                         return candidate;
                 }
             }
@@ -82,9 +87,207 @@ public sealed class OsuLibrary
         return string.Empty;
     }
 
+    private static string? TryDetectFromCommandRegistry(RegistryKey root, string subKeyPath)
+    {
+        try
+        {
+            using var key = root.OpenSubKey(subKeyPath);
+            if (key?.GetValue(null) is string cmd && !string.IsNullOrWhiteSpace(cmd))
+            {
+                string? dir = ExtractDirFromCommand(cmd);
+                if (IsValidOsuDir(dir))
+                    return dir;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string? TryDetectFromUninstallRegistry()
+    {
+        var roots = new (RegistryKey Root, string Path)[]
+        {
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.CurrentUser, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
+        };
+
+        foreach (var (root, path) in roots)
+        {
+            try
+            {
+                using var uninstallKey = root.OpenSubKey(path);
+                if (uninstallKey == null) continue;
+
+                foreach (string subName in uninstallKey.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var sub = uninstallKey.OpenSubKey(subName);
+                        if (sub?.GetValue("DisplayName") is not string displayName ||
+                            !displayName.StartsWith("osu!", StringComparison.OrdinalIgnoreCase) ||
+                            displayName.Contains("lazer", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (sub.GetValue("InstallLocation") is string installLoc)
+                        {
+                            string cleaned = installLoc.Trim().Trim('"');
+                            if (IsValidOsuDir(cleaned))
+                                return cleaned;
+                        }
+
+                        if (sub.GetValue("DisplayIcon") is string displayIcon)
+                        {
+                            string? iconDir = ExtractDirFromIconValue(displayIcon);
+                            if (IsValidOsuDir(iconDir))
+                                return iconDir;
+                        }
+
+                        if (sub.GetValue("UninstallString") is string uninstallStr)
+                        {
+                            string? uninstDir = ExtractDirFromCommand(uninstallStr);
+                            if (IsValidOsuDir(uninstDir))
+                                return uninstDir;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    private static string? ExtractDirFromCommand(string? cmd)
+    {
+        if (string.IsNullOrWhiteSpace(cmd))
+            return null;
+
+        string exePath = cmd.Trim();
+        if (exePath.StartsWith('"'))
+        {
+            int endQ = exePath.IndexOf('"', 1);
+            if (endQ > 1)
+                exePath = exePath[1..endQ];
+        }
+        else
+        {
+            int exeIdx = exePath.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (exeIdx > 0)
+            {
+                exePath = exePath[..(exeIdx + 4)];
+            }
+            else
+            {
+                int sp = exePath.IndexOf(' ');
+                if (sp > 0)
+                    exePath = exePath[..sp];
+            }
+        }
+
+        try
+        {
+            return Path.GetDirectoryName(exePath);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ExtractDirFromIconValue(string? iconValue)
+    {
+        if (string.IsNullOrWhiteSpace(iconValue))
+            return null;
+
+        string s = iconValue.Trim();
+        if (s.StartsWith('"'))
+        {
+            int endQ = s.IndexOf('"', 1);
+            if (endQ > 1)
+                s = s[1..endQ];
+        }
+        else
+        {
+            int comma = s.LastIndexOf(',');
+            if (comma > 0)
+                s = s[..comma].Trim();
+        }
+
+        if (Directory.Exists(s))
+            return s;
+
+        try
+        {
+            return Path.GetDirectoryName(s);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string ResolveSongsDirectory(string osuPath)
+    {
+        if (string.IsNullOrWhiteSpace(osuPath))
+            return string.Empty;
+
+        string fallback = Path.Combine(osuPath, "Songs");
+        if (!Directory.Exists(osuPath))
+            return fallback;
+
+        try
+        {
+            var cfgFiles = Directory.EnumerateFiles(osuPath, "osu!.*.cfg")
+                .OrderByDescending(f =>
+                {
+                    try { return File.GetLastWriteTimeUtc(f); }
+                    catch { return DateTime.MinValue; }
+                });
+
+            foreach (var cfgFile in cfgFiles)
+            {
+                try
+                {
+                    foreach (var rawLine in File.ReadLines(cfgFile))
+                    {
+                        string trimmed = rawLine.Trim();
+                        if (trimmed.Length == 0 || trimmed.StartsWith('#'))
+                            continue;
+
+                        int eq = trimmed.IndexOf('=');
+                        if (eq <= 0)
+                            continue;
+
+                        string key = trimmed[..eq].Trim();
+                        if (!key.Equals("BeatmapDirectory", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string val = trimmed[(eq + 1)..].Trim().Trim('"');
+                        if (string.IsNullOrEmpty(val))
+                            continue;
+
+                        string resolved = Path.IsPathRooted(val)
+                            ? val
+                            : Path.GetFullPath(Path.Combine(osuPath, val));
+                        if (Directory.Exists(resolved))
+                            return resolved;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        return fallback;
+    }
+
     public void Load(string osuPath)
     {
         OsuPath = osuPath;
+        SongsDirectory = ResolveSongsDirectory(osuPath);
         BeatmapIndex = LoadBeatmapIndex(osuPath);
         Skins = ListSkins(osuPath);
         Replays = ListReplays(osuPath, BeatmapIndex);
@@ -135,10 +338,10 @@ public sealed class OsuLibrary
     private static Dictionary<string, OsuDbBeatmapEntry> ScanSongsWithCache(string osuPath)
     {
         var result = new Dictionary<string, OsuDbBeatmapEntry>(StringComparer.OrdinalIgnoreCase);
-        string songsDir = Path.Combine(osuPath, "Songs");
+        string songsDir = ResolveSongsDirectory(osuPath);
         if (!Directory.Exists(songsDir)) return result;
 
-        string cachePath = Path.Combine(AppContext.BaseDirectory, "cache.json");
+        string cachePath = Path.Combine(AppSettings.AppDataDirectory, "cache.json");
         var prevCache = new Dictionary<string, CachedMap>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -182,6 +385,9 @@ public sealed class OsuLibrary
 
         try
         {
+            string? cacheDir = Path.GetDirectoryName(cachePath);
+            if (!string.IsNullOrEmpty(cacheDir))
+                Directory.CreateDirectory(cacheDir);
             File.WriteAllText(cachePath, JsonSerializer.Serialize(newCache));
         }
         catch { }
@@ -196,6 +402,8 @@ public sealed class OsuLibrary
         string replaysDir = Path.Combine(osuPath, "Replays");
         if (!Directory.Exists(replaysDir)) return list;
 
+        string songsDir = ResolveSongsDirectory(osuPath);
+
         foreach (var file in Directory.EnumerateFiles(replaysDir, "*.osr"))
         {
             try
@@ -208,7 +416,7 @@ public sealed class OsuLibrary
                 if (index.TryGetValue(r.BeatmapMd5, out var entry))
                 {
                     title = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
-                    string candidate = Path.Combine(osuPath, "Songs", entry.FolderName, entry.OsuFilename);
+                    string candidate = Path.Combine(songsDir, entry.FolderName, entry.OsuFilename);
                     if (File.Exists(candidate))
                         mapPath = candidate;
                 }
@@ -241,7 +449,8 @@ public sealed class OsuLibrary
         if (string.IsNullOrEmpty(md5) || string.IsNullOrEmpty(OsuPath)) return null;
         if (BeatmapIndex.TryGetValue(md5, out var entry))
         {
-            string p = Path.Combine(OsuPath, "Songs", entry.FolderName, entry.OsuFilename);
+            string songsDir = string.IsNullOrEmpty(SongsDirectory) ? ResolveSongsDirectory(OsuPath) : SongsDirectory;
+            string p = Path.Combine(songsDir, entry.FolderName, entry.OsuFilename);
             if (File.Exists(p)) return p;
         }
         return null;

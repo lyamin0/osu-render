@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ImGuiNET;
 using Silk.NET.Input;
@@ -15,30 +16,71 @@ namespace OsuRender.App;
 
 public static class Program
 {
+    private static readonly nint DpiAwarenessContextPerMonitorAwareV2 = -4;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetProcessDpiAwarenessContext(nint dpiContext);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
+    public static string CurrentVersion
+    {
+        get
+        {
+            var v = typeof(Program).Assembly.GetName().Version;
+            if (v == null) return "1.1.0";
+            return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
+        }
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
+        // Enable Per-Monitor v2 DPI awareness before GLFW or WinForms initializes
+        try
+        {
+            SetProcessDpiAwarenessContext(DpiAwarenessContextPerMonitorAwareV2);
+        }
+        catch { }
+
         bool smokeTest = args.Contains("--smoke", StringComparer.OrdinalIgnoreCase);
         string? screenshotPath = null;
+        string? initialTab = null;
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--screenshot", StringComparison.OrdinalIgnoreCase))
                 screenshotPath = args[i + 1];
+            else if (args[i].Equals("--tab", StringComparison.OrdinalIgnoreCase))
+                initialTab = args[i + 1];
         }
+
+        bool isHeadless = smokeTest || screenshotPath != null;
 
         try
         {
+            var settings = AppSettings.Load();
+            L10n.SetLanguage(settings.UiLanguage);
+
+            float dpiScale = GetSystemDpiScale();
+            UiTheme.Scale = dpiScale;
+
+            int initW = (int)MathF.Round(1280f * dpiScale);
+            int initH = (int)MathF.Round(760f * dpiScale);
+            ClampToPrimaryWorkArea(ref initW, ref initH);
+
             GlfwWindowing.RegisterPlatform();
             GlfwInput.RegisterPlatform();
 
-            var settings = AppSettings.Load();
-
             var options = WindowOptions.Default with
             {
-                Size = new Silk.NET.Maths.Vector2D<int>(1280, 760),
+                Size = new Silk.NET.Maths.Vector2D<int>(initW, initH),
                 Title = "OsuRender",
                 VSync = true,
-                IsVisible = !smokeTest && screenshotPath == null,
+                IsVisible = !isHeadless,
                 API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3))
             };
 
@@ -53,7 +95,20 @@ public static class Program
             window.Load += () =>
             {
                 if (window.Native?.Win32 is { } win32)
+                {
                     UiTheme.EnableWindowsDarkTitleBar(win32.Hwnd);
+                    float winScale = GetWindowDpiScale(win32.Hwnd);
+                    if (winScale > 0f && MathF.Abs(winScale - dpiScale) > 0.01f)
+                    {
+                        dpiScale = winScale;
+                        int newW = (int)MathF.Round(1280f * dpiScale);
+                        int newH = (int)MathF.Round(760f * dpiScale);
+                        ClampToPrimaryWorkArea(ref newW, ref newH);
+                        window.Size = new Silk.NET.Maths.Vector2D<int>(newW, newH);
+                    }
+                }
+
+                UiTheme.Scale = dpiScale;
 
                 gl = window.CreateOpenGL();
                 input = window.CreateInput();
@@ -65,19 +120,35 @@ public static class Program
 
                 if (File.Exists(regularPath))
                 {
-                    var fontCfg = new ImGuiFontConfig(regularPath, 17, io => io.Fonts.GetGlyphRangesCyrillic());
+                    float regPx = MathF.Round(17f * dpiScale);
+                    float headPx = MathF.Round(20f * dpiScale);
+                    float titlePx = MathF.Round(26f * dpiScale);
+
+                    var fontCfg = new ImGuiFontConfig(regularPath, Math.Max(10, (int)regPx), io => io.Fonts.GetGlyphRangesCyrillic());
                     imgui = new ImGuiController(gl, window, input, fontCfg, onConfigureIO: () =>
                     {
                         var io = ImGui.GetIO();
+                        io.Fonts.Clear();
                         var ranges = io.Fonts.GetGlyphRangesCyrillic();
-                        var reg = io.Fonts.Fonts[0];
-                        var heading = File.Exists(semiboldPath)
-                            ? io.Fonts.AddFontFromFileTTF(semiboldPath, 20f, null, ranges)
-                            : reg;
-                        var title = File.Exists(boldPath)
-                            ? io.Fonts.AddFontFromFileTTF(boldPath, 26f, null, ranges)
-                            : heading;
-                        uiFonts = new UiFonts(reg, heading, title);
+                        unsafe
+                        {
+                            ImFontConfig* rawCfg = ImGuiNative.ImFontConfig_ImFontConfig();
+                            var cfg = new ImFontConfigPtr(rawCfg);
+                            cfg.OversampleH = 2;
+                            cfg.OversampleV = 2;
+                            cfg.PixelSnapH = true;
+
+                            var reg = io.Fonts.AddFontFromFileTTF(regularPath, regPx, cfg, ranges);
+                            var heading = File.Exists(semiboldPath)
+                                ? io.Fonts.AddFontFromFileTTF(semiboldPath, headPx, cfg, ranges)
+                                : reg;
+                            var title = File.Exists(boldPath)
+                                ? io.Fonts.AddFontFromFileTTF(boldPath, titlePx, cfg, ranges)
+                                : heading;
+
+                            ImGuiNative.ImFontConfig_destroy(rawCfg);
+                            uiFonts = new UiFonts(reg, heading, title);
+                        }
                     });
                 }
                 else
@@ -90,8 +161,8 @@ public static class Program
                     ImGui.GetIO().NativePtr->IniFilename = null;
                 }
 
-                UiTheme.ApplyModernDarkTheme();
-                app = new LauncherApp(window, gl, input, settings, uiFonts);
+                UiTheme.ApplyModernDarkTheme(dpiScale);
+                app = new LauncherApp(window, gl, input, settings, uiFonts, initialTab, isHeadless);
             };
 
             window.Render += dt =>
@@ -142,7 +213,7 @@ public static class Program
             }
             catch { }
 
-            if (smokeTest || screenshotPath != null)
+            if (isHeadless)
             {
                 Console.Error.WriteLine(ex);
                 Environment.Exit(1);
@@ -150,13 +221,52 @@ public static class Program
             else
             {
                 MessageBox.Show(
-                    $"Ошибка запуска OsuRender:\n\n{ex.Message}\n\nПодробности записаны в crash.log",
-                    "OsuRender — Ошибка",
+                    L10n.CrashMessage(ex.Message),
+                    L10n.CrashTitle,
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
                 Environment.Exit(1);
             }
         }
+    }
+
+    private static float GetSystemDpiScale()
+    {
+        try
+        {
+            uint dpi = GetDpiForSystem();
+            if (dpi >= 72)
+                return Math.Clamp(dpi / 96f, 1.0f, 2.5f);
+        }
+        catch { }
+        return 1.0f;
+    }
+
+    private static float GetWindowDpiScale(nint hwnd)
+    {
+        if (hwnd == 0) return 0f;
+        try
+        {
+            uint dpi = GetDpiForWindow(hwnd);
+            if (dpi >= 72)
+                return Math.Clamp(dpi / 96f, 1.0f, 2.5f);
+        }
+        catch { }
+        return 0f;
+    }
+
+    private static void ClampToPrimaryWorkArea(ref int w, ref int h)
+    {
+        try
+        {
+            var wa = Screen.PrimaryScreen?.WorkingArea ?? Rectangle.Empty;
+            if (wa.Width > 0 && wa.Height > 0)
+            {
+                w = Math.Min(w, Math.Max(800, wa.Width - 20));
+                h = Math.Min(h, Math.Max(600, wa.Height - 48));
+            }
+        }
+        catch { }
     }
 
     private static unsafe void SaveBackbufferPng(GL gl, int w, int h, string path)

@@ -1,0 +1,231 @@
+using OsuRender.Core.Settings;
+
+namespace OsuRender.App.Ui;
+
+public static class L10n
+{
+    public static string CurrentLanguage { get; private set; } = "en";
+    public static bool IsRussian => string.Equals(CurrentLanguage, "ru", StringComparison.OrdinalIgnoreCase);
+
+    public static void SetLanguage(string? lang)
+    {
+        CurrentLanguage = string.Equals(lang?.Trim(), "ru", StringComparison.OrdinalIgnoreCase) ? "ru" : "en";
+    }
+
+    private static string Pick(string en, string ru) => IsRussian ? ru : en;
+
+    // Crash dialog
+    public static string CrashTitle => Pick("OsuRender — Error", "OsuRender — Ошибка");
+    public static string CrashMessage(string message) => Pick(
+        $"Failed to start OsuRender:\n\n{message}\n\nDetails were saved to crash.log",
+        $"Ошибка запуска OsuRender:\n\n{message}\n\nПодробности записаны в crash.log");
+
+    // Sidebar & navigation
+    public static string NavHeader => Pick("NAVIGATION", "НАВИГАЦИЯ");
+    public static string NavReplays => Pick("Replays & Beatmaps", "Реплеи и карты");
+    public static string NavSkin => Pick("Skin", "Скин");
+    public static string NavVideo => Pick("Video & Codec", "Видео и кодек");
+    public static string NavVisuals => Pick("Visuals, Audio & HUD", "Вид, звук и HUD");
+
+    public static string PresetHeader => Pick("CURRENT PRESET", "ТЕКУЩИЙ ПРЕСЕТ");
+    public static string PresetBgAudio(float dimPct, float musicPct, float hsPct) => Pick(
+        $"Dim {dimPct:0}% · {musicPct:0}% / {hsPct:0}%",
+        $"Фон {dimPct:0}% · {musicPct:0}% / {hsPct:0}%");
+    public static string BtnSaveDefaultShort => Pick("Save as default", "Сохранить по умолч.");
+    public static string BtnCheckUpdates => Pick("Check updates", "Обновления");
+    public static string BtnCheckingUpdates => Pick("Checking...", "Проверка...");
+
+    // Codecs
+    public static string CodecShort(VideoCodecType codec) => codec switch
+    {
+        VideoCodecType.H264Nvenc => "NVENC H.264",
+        VideoCodecType.HevcNvenc => "NVENC HEVC",
+        VideoCodecType.LibX264 => "CPU x264",
+        _ => Pick("Auto (NVENC)", "Авто (NVENC)")
+    };
+
+    // Update banner & status
+    private static string FormatTag(string tag) =>
+        tag.StartsWith('v') || tag.StartsWith('V') ? tag : $"v{tag}";
+
+    public static string UpdateAvailable(string tag) => Pick(
+        $"Update available: {FormatTag(tag)}",
+        $"Доступно обновление: {FormatTag(tag)}");
+    public static string BtnUpdateNow => Pick("Update now", "Обновить");
+    public static string BtnWhatsNew => Pick("What's new", "Что нового");
+    public static string UpdateDownloadingProgress(string tag, double pct, double dlMb, double totalMb) => Pick(
+        $"Downloading {FormatTag(tag)}... {pct:0}% ({dlMb:0.1} / {totalMb:0.1} MB)",
+        $"Загрузка {FormatTag(tag)}... {pct:0}% ({dlMb:0.1} / {totalMb:0.1} МБ)");
+    public static string UpdateDownloadingIndeterminate(string tag, double dlMb) => Pick(
+        $"Downloading {FormatTag(tag)}... ({dlMb:0.1} MB)",
+        $"Загрузка {FormatTag(tag)}... ({dlMb:0.1} МБ)");
+    public static string UpdateUpToDate(string ver) => Pick(
+        $"You're on the latest version (v{ver}).",
+        $"У вас установлена последняя версия (v{ver}).");
+    public static string UpdateCheckFailed => Pick(
+        "Could not check for updates.",
+        "Не удалось проверить обновления.");
+    public static string UpdateDownloadFailed(string err) => Pick(
+        $"Update download failed: {err}",
+        $"Ошибка загрузки обновления: {err}");
+    public static string UpdateCancelled => Pick(
+        "Update download cancelled.",
+        "Загрузка обновления отменена.");
+    public static string UpdateLaunchingInstaller => Pick(
+        "Launching installer...",
+        "Запуск установщика...");
+
+    // Footer
+    public static string BtnPreview => Pick("Preview", "Предпросмотр");
+    public static string BtnRenderMp4 => Pick("Render to MP4", "Рендер в MP4");
+
+    // Preview overlay
+    public static string PreviewBackToMenu => Pick("<- Menu (Esc)", "<- Меню (Esc)");
+    public static string PreviewPause => Pick("Pause (Space)", "Пауза (Space)");
+    public static string PreviewPlay => Pick("Play (Space)", "Играть (Space)");
+    public static string PreviewHint => Pick(
+        "  <- / -> : ±5s   |   Click bottom bar to seek",
+        "  <- / -> : ±5с   |   Клик по полосе внизу: перемотка");
+
+    // Replays tab
+    public static string LabelOsuFolder => Pick("osu! folder:", "Папка osu!:");
+    public static string BtnBrowse => Pick("Browse...", "Обзор...");
+    public static string BtnRefresh => Pick("Refresh", "Обновить");
+    public static string BtnOpenOsr => Pick("Open .osr...", "Открыть .osr...");
+    public static string BtnOpenOszOsu => Pick("Open .osz / .osu...", "Открыть .osz / .osu...");
+    public static string DragDropHint => Pick(
+        "Drag & drop .osr / .osz / .osu files into this window",
+        "Перетащите .osr / .osz / .osu прямо в окно программы");
+    public static string DialogFilterOsr => Pick("osu! Replay (*.osr)|*.osr", "Реплей osu! (*.osr)|*.osr");
+    public static string DialogFilterBeatmap => Pick("osu! Beatmap (*.osz;*.osu)|*.osz;*.osu", "Карта osu! (*.osz;*.osu)|*.osz;*.osu");
+    public static string SearchReplaysHint => Pick(
+        "Search by beatmap, player or mods...",
+        "Поиск по названию карты, игроку или модам...");
+    public static string LoadingReplays => Pick("Loading replay list...", "Загрузка списка реплеев...");
+    public static string NoReplaysFound => Pick(
+        "No .osr files found in Replays folder.",
+        "В папке Replays пока нет .osr файлов.");
+    public static string SelectReplayPrompt => Pick(
+        "Select a replay on the left or drag & drop an .osr file here.",
+        "Выберите реплей слева или перетащите .osr файл в окно.");
+    public static string StatAccuracy => Pick("ACCURACY", "ТОЧНОСТЬ");
+    public static string StatMaxCombo => Pick("MAX COMBO", "МАКС. КОМБО");
+    public static string LabelScore(int score) => Pick($"Score: {score:N0}", $"Счёт: {score:N0}");
+    public static string LabelDate(DateTime localTime) => Pick(
+        $"Date: {localTime:yyyy-MM-dd HH:mm}",
+        $"Дата: {localTime:yyyy-MM-dd HH:mm}");
+    public static string BadgeMapFound => Pick(
+        "Beatmap found · ready to render",
+        "Карта найдена · готово к рендеру");
+    public static string BadgeMapMissing => Pick(
+        "Beatmap missing · drop .osz/.osu",
+        "Карта не найдена · перетащите .osz/.osu");
+    public static string BeatmapNotFoundMd5(string md5) => Pick(
+        $"Beatmap not found (MD5: {md5})",
+        $"Карта не найдена (MD5: {md5})");
+
+    // Status & errors
+    public static string StatusScanningLibrary => Pick("Scanning osu! library...", "Сканирую библиотеку osu!...");
+    public static string StatusLibraryReady(int replays, int skins, int maps) => Pick(
+        $"Library ready: {replays} replays · {skins} skins · {maps:N0} maps",
+        $"Библиотека готова: {replays} реплеев · {skins} скинов · {maps:N0} карт");
+    public static string ErrLibraryLoad => Pick("Failed to load osu! library", "Ошибка загрузки osu!");
+    public static string ErrOnlyStandard => Pick("Only osu!standard mode is supported.", "Поддерживается только режим osu!standard.");
+    public static string StatusReplayLoaded(string fileName) => Pick($"Loaded replay: {fileName}", $"Загружен реплей: {fileName}");
+    public static string StatusOszExtracted(int count) => Pick($"Extracted .osz: {count} difficulties.", $"Распакован .osz: {count} сложностей.");
+    public static string StatusBeatmapLoaded(string title) => Pick($"Loaded beatmap: {title}", $"Загружена карта: {title}");
+    public static string ErrFileRead(string message) => Pick($"Failed to read file: {message}", $"Ошибка чтения файла: {message}");
+    public static string StatusSavedAllDefaults => Pick(
+        "All current settings (skin, video, audio, HUD) saved as default profile!",
+        "Все текущие настройки (скин, видео, звук, HUD) сохранены как профиль по умолчанию!");
+    public static string StatusLoadedUserDefaults => Pick(
+        "Loaded your saved default settings.",
+        "Загружены ваши сохранённые настройки по умолчанию.");
+    public static string StatusResetFactoryDefaults => Pick(
+        "Reset to factory defaults (dim 90%, music 70%, hitsounds 50%).",
+        "Сброшено к заводским настройкам (фон 90%, музыка 70%, хитсаунды 50%).");
+    public static string StatusDefaultSkinSaved(string skin) => Pick(
+        $"Default skin saved: {skin}",
+        $"Скин по умолчанию сохранён: {skin}");
+    public static string StatusPreparingSession => Pick(
+        "Loading beatmap, simulating hits, calculating PP and mixing audio...",
+        "Загрузка карты, симуляция попаданий, расчёт PP и сведение звука...");
+    public static string ErrSessionPrepare => Pick("Failed to prepare session", "Ошибка подготовки сессии");
+
+    // Skin tab
+    public static string SkinTitle => Pick("osu! Skin", "Скин osu!");
+    public static string SkinInstalledLabel => Pick("Installed skin from Skins folder:", "Установленный скин из папки Skins:");
+    public static string SkinNoneSelected => Pick("(none selected)", "(не выбран)");
+    public static string BadgeDefaultSkin => Pick("Default skin", "Скин по умолчанию");
+    public static string BtnSetDefaultSkin => Pick("Set as default skin", "Сделать скином по умолчанию");
+    public static string SkinsFoundNote(int count) => Pick(
+        $"Skins found: {count}. Your selected skin is automatically remembered between launches.",
+        $"Найдено скинов: {count}. Выбранный скин автоматически запоминается между запусками.");
+    public static string SavedDefaultSkin(string skin) => Pick(
+        $"Saved default skin: {skin}",
+        $"Сохранённый скин по умолчанию: {skin}");
+    public static string SkinBeatmapResources => Pick("Beatmap resources", "Ресурсы самой карты");
+    public static string ChkUseBeatmapSkin => Pick(
+        "Use beatmap skin (if present in beatmap folder)",
+        "Использовать скин карты (если есть в папке карты)");
+    public static string ChkUseBeatmapHitsounds => Pick("Use beatmap hitsounds", "Использовать хитсаунды карты");
+
+    // Video tab
+    public static string VideoTitle => Pick("Video & Export Settings", "Параметры видео и экспорта");
+    public static string LabelResolution => Pick("Resolution", "Разрешение");
+    public static string ResCustom => Pick("Custom", "Своё");
+    public static string LabelWidth => Pick("Width", "Ширина");
+    public static string LabelHeight => Pick("Height", "Высота");
+    public static string LabelFps => Pick("Frame rate (FPS)", "Частота кадров (FPS)");
+    public static string LabelCodecQuality => Pick("Codec & Quality", "Кодек и качество");
+    public static string SliderQuality => Pick(
+        "Quality CQ/CRF (lower = higher bitrate)",
+        "Качество CQ/CRF (меньше = выше битрейт)");
+    public static string LabelOutputFolder => Pick("Folder", "Папка");
+    public static string BtnChooseFolder => Pick("Choose...", "Выбрать...");
+    public static string LabelOutputFile => Pick("File", "Файл");
+
+    // Visuals tab
+    public static string VisualsTitle => Pick("Visuals, Audio & HUD", "Внешний вид, звук и HUD");
+    public static string CardPlayfield => Pick("Playfield", "Игровое поле");
+    public static string SliderBgDim => Pick("Background dim: %.0f%%", "Затемнение фона: %.0f%%");
+    public static string SliderCursorSize => Pick("Cursor size: %.2fx", "Размер курсора: %.2fx");
+    public static string SliderCursorTrail => Pick("Cursor trail: %.2fx", "Длина следа: %.2fx");
+    public static string ChkSnakingSliders => Pick("Snaking sliders", "Snaking слайдеры");
+    public static string CardAudioProfile => Pick("Audio & Default Profile", "Звук и профиль по умолчанию");
+    public static string SliderMusicVol => Pick("Music volume: %.0f%%", "Громкость музыки: %.0f%%");
+    public static string SliderHitsoundVol => Pick("Hitsound volume: %.0f%%", "Громкость хитсаундов: %.0f%%");
+    public static string BtnSaveAllDefaults => Pick("Save all as default", "Сохранить всё по умолчанию");
+    public static string BtnLoadMyDefaults => Pick("Load my defaults", "Загрузить мои");
+    public static string BtnFactoryDefaults => Pick("Factory (90% / 70% / 50%)", "Заводские (90% / 70% / 50%)");
+    public static string ChkCheckUpdatesStartup => Pick("Check for updates on startup", "Проверять обновления при запуске");
+    public static string CardHud => Pick("HUD Elements", "Элементы HUD");
+    public static string ChkShowHud => Pick("Show HUD", "Показывать HUD целиком");
+    public static string ChkScore => Pick("Score", "Счёт");
+    public static string ChkCombo => Pick("Combo", "Комбо");
+    public static string ChkAccuracy => Pick("Accuracy", "Точность");
+    public static string ChkHpBar => Pick("HP Bar", "HP-бар");
+    public static string ChkHitError => "Hit Error Meter";
+    public static string ChkKeyOverlay => Pick("Key Overlay", "Нажатия клавиш");
+    public static string ChkLivePp => "Live PP";
+    public static string ChkMods => Pick("Mods", "Моды");
+    public static string ChkPlayerName => Pick("Player & Beatmap Name", "Имя игрока и карты");
+    public static string ChkProgressBar => Pick("Progress Bar", "Прогресс-бар");
+
+    // Export modal
+    public static string ExportModalTitle => Pick("Render Video", "Рендер видео");
+    public static string ExportCodecLine(string codec, int w, int h, int fps) => Pick(
+        $"Codec: {codec}  ·  {w}×{h} @ {fps} FPS",
+        $"Кодек: {codec}  ·  {w}×{h} @ {fps} FPS");
+    public static string ExportSpeedEta(double fps, TimeSpan eta) => Pick(
+        $"Speed: {fps:0.0} fps   ·   ETA: {eta:mm\\:ss}",
+        $"Скорость: {fps:0.0} fps   ·   Осталось: {eta:mm\\:ss}");
+    public static string ExportError(string err) => Pick($"Error: {err}", $"Ошибка: {err}");
+    public static string BtnCancel => Pick("Cancel", "Отмена");
+    public static string BtnClose => Pick("Close", "Закрыть");
+    public static string ExportDone(double sec, double fps) => Pick(
+        $"Done in {sec:0.1}s! ({fps:0.1} fps)",
+        $"Готово за {sec:0.1} с! ({fps:0.1} fps)");
+    public static string BtnOpenVideo => Pick("Open video", "Открыть видео");
+    public static string BtnOpenFolder => Pick("Open folder", "Открыть папку");
+}

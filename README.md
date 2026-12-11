@@ -6,7 +6,7 @@
 
 **Standalone Windows osu!standard replay renderer and real-time previewer**
 
-Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio, and FFmpeg (NVENC / libx264). Works 100% offline.
+Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio, and FFmpeg (NVENC / libx264). Renders 100% offline, with optional one-click updates.
 
 [![CI](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml/badge.svg)](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lyamin0/osu-render?color=FF5C9E&label=Download)](https://github.com/lyamin0/osu-render/releases/latest)
@@ -47,12 +47,13 @@ Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio
 
 - **Fast Hardware-Accelerated MP4 Export** — Renders `.osr` replays + `.osu` / `.osz` beatmaps directly to MP4 at 720p, 1080p, 1440p, 4K, or custom resolutions and 30 / 60 / 120 / 144 / 240 FPS. Supports NVIDIA **NVENC H.264 / HEVC** via triple-buffered OpenGL PBO readback with automatic **libx264** software fallback.
 - **Real-Time Preview with WASAPI Audio** — Watch any replay with synchronized music and hitsounds before exporting, with instant pause and seeking.
-- **Modern Dark Launcher UI** — osu!lazer-inspired Dear ImGui interface featuring a native Windows DWM dark titlebar, sidebar navigation, beatmap background preview card, one-click resolution/FPS preset chips, native file dialogs, and Drag & Drop support (`.osr`, `.osz`, `.osu`).
-- **Auto-Detected osu! Library** — Automatically reads `osu!.db` along with `Songs`, `Replays`, and `Skins` folders, and matches replays to beatmaps by MD5 hash.
+- **Modern High-DPI Dark Launcher UI (`EN` / `RU`)** — Per-Monitor v2 DPI-aware osu!lazer-inspired Dear ImGui interface for razor-sharp text on 1080p, 2K, and 4K displays, featuring English default localization with a live `EN | RU` toggle, native Windows DWM dark titlebar, sidebar navigation, beatmap background preview card, one-click resolution/FPS preset chips, native file dialogs, and Drag & Drop support (`.osr`, `.osz`, `.osu`).
+- **Smart Auto-Detected osu! Library** — Automatically locates osu!stable via Windows Registry and drive scanning (excluding osu!lazer), reads `osu!.db` along with custom `BeatmapDirectory` paths from `osu!.*.cfg`, scans `Songs`, `Replays`, and `Skins`, and matches replays to beatmaps by MD5 hash.
 - **Full osu! Skin Support** — Parses `skin.ini`, `@2x` HD textures, animated elements, custom combo colors, and hitsound banks, backed by a clean built-in procedural fallback skin.
 - **Mods, Hit Simulation & Live PP** — Full visual and gameplay support for `HR`, `HD`, `EZ`, `DT`, `NC`, and `HT` (plus `NF`, `SO`, `PF`, `SD`, `FL` mod badges). Accurate osu!stable-style hit simulation drives combo, score, accuracy, HP, hit error bar, and live + final PP ported from `ppy/osu`.
-- **Persistent Settings & Custom Defaults** — All selections (default skin, osu! folder, resolution, FPS, codec, audio volumes, dim, and HUD toggles) are automatically saved in `%LOCALAPPDATA%\OsuRender\`. You can pin your favorite skin as default or save/restore your entire custom defaults profile in one click. Factory defaults: 90% background dim, 70% music volume, 50% hitsound volume.
-- **100% Offline** — No accounts, API keys, or cloud services required.
+- **In-App Update Notifications & 1-Click Auto-Updater** — Automatically checks GitHub Releases on startup (toggleable in Visuals settings) and lets you download and install new releases in one click without losing your saved settings.
+- **Persistent Settings & Custom Defaults** — All selections (language, default skin, osu! folder, resolution, FPS, codec, audio volumes, dim, and HUD toggles) are automatically saved in `%LOCALAPPDATA%\OsuRender\`. You can pin your favorite skin as default or save/restore your entire custom defaults profile in one click. Factory defaults: 90% background dim, 70% music volume, 50% hitsound volume.
+- **Offline Rendering** — No accounts, API keys, or cloud services required (startup update check is optional and can be turned off).
 
 ---
 
@@ -138,19 +139,23 @@ osu-render/
 │   │   ├── Replays/             # .osr LZMA parser & writer
 │   │   ├── Settings/            # JSON-persisted app & render presets
 │   │   ├── Simulation/          # Stable-style hit judge, score processor & live PP timeline
-│   │   └── Skinning/            # skin.ini parser, asset resolver & procedural fallback skin
+│   │   ├── Skinning/            # skin.ini parser, asset resolver & procedural fallback skin
+│   │   └── Updates/             # GitHub Releases version check, download & silent auto-updater
 │   └── OsuRender.App/           # Desktop application & rendering engine
 │       ├── Export/              # Triple-buffered PBO -> FFmpeg NVENC/x264 video exporter
 │       ├── Graphics/            # SpriteBatch, MSAA FBO, GPU SliderRenderer, GlTextRenderer
 │       ├── Hud/                 # Score, accuracy, combo, HP, hit error, key overlay & live PP
 │       ├── Preview/             # Real-time WASAPI audio player (NAudio)
 │       ├── Scene/               # PlayfieldScene (background, objects, cursor & HUD compositor)
-│       └── Ui/                  # Dear ImGui launcher, dark theme & Win32 DWM styling
+│       └── Ui/                  # High-DPI Dear ImGui launcher, EN/RU L10n, dark theme & DWM
+├── installer/
+│   └── OsuRender.iss            # Inno Setup 6 Windows installer script (EN/RU)
 ├── tests/
-│   └── OsuRender.Tests/         # xUnit tests (parsers, simulation, PP, skins, audio, export)
+│   └── OsuRender.Tests/         # xUnit tests (parsers, simulation, PP, skins, audio, updater)
 ├── scripts/
 │   ├── download-ffmpeg.ps1      # Downloads gyan.dev FFmpeg essentials into tools/ffmpeg/
-│   └── build.ps1                # Self-contained Release publish script
+│   ├── build.ps1                # Self-contained Release publish script
+│   └── build-installer.ps1      # Builds publish/OsuRender-Setup.exe via Inno Setup 6
 ├── docs/
 │   ├── ARCHITECTURE.md          # System architecture & rendering pipeline overview
 │   └── assets/                  # README screenshots

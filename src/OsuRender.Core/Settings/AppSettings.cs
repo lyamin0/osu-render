@@ -13,7 +13,7 @@ public enum VideoCodecType
 
 public sealed class AppSettings
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
     public const float DefaultBackgroundDim = 0.9f;
     public const float DefaultMusicVolume = 0.7f;
     public const float DefaultHitsoundVolume = 0.5f;
@@ -23,6 +23,8 @@ public sealed class AppSettings
     public string OsuPath { get; set; } = string.Empty;
     public string OutputFolder { get; set; } = GetDefaultOutputFolder();
     public string SelectedSkin { get; set; } = string.Empty;
+    public string UiLanguage { get; set; } = "en";
+    public bool CheckUpdatesOnStartup { get; set; } = true;
 
     public int VideoWidth { get; set; } = 1920;
     public int VideoHeight { get; set; } = 1080;
@@ -80,6 +82,8 @@ public sealed class AppSettings
             OsuPath = source.OsuPath;
         OutputFolder = string.IsNullOrWhiteSpace(source.OutputFolder) ? GetDefaultOutputFolder() : source.OutputFolder;
         SelectedSkin = source.SelectedSkin;
+        UiLanguage = string.IsNullOrWhiteSpace(source.UiLanguage) ? "en" : source.UiLanguage;
+        CheckUpdatesOnStartup = source.CheckUpdatesOnStartup;
 
         VideoWidth = source.VideoWidth;
         VideoHeight = source.VideoHeight;
@@ -198,10 +202,10 @@ public sealed class AppSettings
         // First launch: if user defaults exist, seed from them
         if (overridePath == null && File.Exists(UserDefaultsFilePath))
         {
-            var fromDefaults = TryDeserialize(UserDefaultsFilePath, out _);
+            var fromDefaults = TryDeserialize(UserDefaultsFilePath, out int defaultsVer);
             if (fromDefaults != null)
             {
-                fromDefaults.SettingsVersion = CurrentVersion;
+                MigrateVersion(fromDefaults, defaultsVer);
                 fromDefaults.Save(path);
                 return fromDefaults;
             }
@@ -229,6 +233,13 @@ public sealed class AppSettings
             {
                 loaded.OutputFolder = GetDefaultOutputFolder();
             }
+            changed = true;
+        }
+        if (version < 3)
+        {
+            if (string.IsNullOrWhiteSpace(loaded.UiLanguage))
+                loaded.UiLanguage = "en";
+            loaded.CheckUpdatesOnStartup = true;
             changed = true;
         }
         if (loaded.SettingsVersion != CurrentVersion)

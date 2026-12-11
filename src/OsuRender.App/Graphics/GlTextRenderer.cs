@@ -35,7 +35,7 @@ public sealed class GlTextRenderer : IDisposable
         if (string.IsNullOrEmpty(text) || color.W <= 0.001f) return;
 
         // Quantize font size to integer px so cache hits nicely
-        int sizeKey = Math.Clamp((int)MathF.Round(fontSizePx), 10, 96);
+        int sizeKey = Math.Clamp((int)MathF.Round(fontSizePx), 10, 160);
         string key = $"{sizeKey}:{(bold ? 'B' : 'R')}:{text}";
 
         if (!_cache.TryGetValue(key, out var tex))
@@ -76,7 +76,7 @@ public sealed class GlTextRenderer : IDisposable
         if (string.IsNullOrEmpty(text)) return;
 
         // Render per-character from cached glyph textures so numbers don't thrash the cache every frame
-        int sizeKey = Math.Clamp((int)MathF.Round(fontSizePx), 10, 96);
+        int sizeKey = Math.Clamp((int)MathF.Round(fontSizePx), 10, 160);
         float scale = fontSizePx / sizeKey;
 
         var glyphs = new List<GlTexture>(text.Length);
