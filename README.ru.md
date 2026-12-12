@@ -25,7 +25,7 @@ Windows x64 · приложение и FFmpeg уже в установщике �
 ## Скриншоты
 
 <p align="center">
-  <img src="docs/assets/launcher.png" alt="Главное окно OsuRender" width="100%" />
+  <img src="docs/assets/launcher-ru.png" alt="Главное окно OsuRender" width="100%" />
 </p>
 
 <table>
