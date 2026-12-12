@@ -85,12 +85,13 @@ public static class L10n
     public static string BtnRenderMp4 => Pick("Render to MP4", "Рендер в MP4");
 
     // Preview overlay
-    public static string PreviewBackToMenu => Pick("<- Menu (Esc)", "<- Меню (Esc)");
+    public static string PreviewBackToMenu => Pick("<- Back to launcher (Esc)", "<- Назад в приложение (Esc)");
+    public static string PreviewWindowTitle => Pick("OsuRender - Preview (Esc or X to return)", "OsuRender - предпросмотр (Esc или X - назад)");
     public static string PreviewPause => Pick("Pause (Space)", "Пауза (Space)");
     public static string PreviewPlay => Pick("Play (Space)", "Играть (Space)");
     public static string PreviewHint => Pick(
-        "  <- / -> : ±5s   |   Drag bottom bar to seek",
-        "  <- / -> : ±5с   |   Перетащите полосу внизу для перемотки");
+        "  Left/Right: +/-5s  |  Drag the bottom bar to seek  |  Esc / X: back",
+        "  Влево/вправо: +/-5с  |  Перемотка нижней полосой  |  Esc / X: назад");
 
     // Replays tab
     public static string LabelOsuFolder => Pick("osu! folder:", "Папка osu!:");

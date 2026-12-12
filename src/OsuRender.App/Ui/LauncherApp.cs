@@ -6,6 +6,7 @@ using System.Windows.Forms;
 using ImGuiNET;
 using Silk.NET.Input;
 using Silk.NET.OpenGL;
+using Silk.NET.OpenGL.Extensions.ImGui;
 using Silk.NET.Windowing;
 using OsuRender.App.Export;
 using OsuRender.App.Graphics;
@@ -159,6 +160,13 @@ public sealed class LauncherApp : IDisposable
     private PreparedSession? _activeSession;
     private SkinResources? _activeSkinRes;
     private PreviewPlayer? _previewPlayer;
+    private IWindow? _previewWindow;
+    private GL? _previewGl;
+    private IInputContext? _previewInput;
+    private ImGuiController? _previewImgui;
+    private PlayfieldScene? _previewScene;
+    private SkinResources? _previewSkinRes;
+    private bool _previewCloseRequested;
     private VideoExporter? _exporter;
     private string _lastExportedFile = string.Empty;
     private PreparedSession? _pendingPrepared;
@@ -195,11 +203,6 @@ public sealed class LauncherApp : IDisposable
 
         SyncPresetIndicesFromSettings();
         RefreshUserDefaultsCache();
-
-        foreach (var kb in input.Keyboards)
-            kb.KeyDown += OnKeyDown;
-        foreach (var mouse in input.Mice)
-            mouse.MouseDown += OnMouseDown;
 
         _window.FileDrop += OnFileDrop;
 
@@ -599,10 +602,10 @@ public sealed class LauncherApp : IDisposable
 
     private void OnKeyDown(IKeyboard keyboard, Key key, int arg3)
     {
-        if (_mode != AppMode.Preview || _previewPlayer == null || _activeSession == null)
+        if (_previewPlayer == null || _activeSession == null)
             return;
 
-        if (key == Key.Escape)
+        if (key is Key.Escape or Key.X)
             ExitPreview();
         else if (key == Key.Space)
             _previewPlayer.TogglePause();
@@ -614,12 +617,15 @@ public sealed class LauncherApp : IDisposable
 
     private void OnMouseDown(IMouse mouse, MouseButton button)
     {
-        if (_mode != AppMode.Preview || _previewPlayer == null || _activeSession == null)
+        if (_previewPlayer == null || _activeSession == null || _previewWindow == null)
             return;
-        if (button != MouseButton.Left || ImGui.GetIO().WantCaptureMouse) return;
+        if (button != MouseButton.Left) return;
 
-        int w = Math.Max(1, _window.Size.X);
-        int h = Math.Max(1, _window.Size.Y);
+        _previewImgui?.MakeCurrent();
+        if (ImGui.GetIO().WantCaptureMouse) return;
+
+        int w = Math.Max(1, _previewWindow.Size.X);
+        int h = Math.Max(1, _previewWindow.Size.Y);
         if (mouse.Position.Y >= h - UiTheme.S(28f))
         {
             _isScrubbingPreview = true;
@@ -638,35 +644,6 @@ public sealed class LauncherApp : IDisposable
     {
         int w = Math.Max(1, _window.FramebufferSize.X);
         int h = Math.Max(1, _window.FramebufferSize.Y);
-
-        if (_mode == AppMode.Preview && _previewPlayer != null)
-        {
-            if (_isScrubbingPreview && _activeSession != null)
-            {
-                if (ImGui.IsMouseDown(ImGuiMouseButton.Left))
-                {
-                    float winW = Math.Max(1f, _window.Size.X);
-                    double frac = Math.Clamp(ImGui.GetMousePos().X / winW, 0.0, 1.0);
-                    double targetMs = _activeSession.Audio.StartBeatmapMs +
-                                      frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
-                    _previewPlayer.SeekBeatmapMs(targetMs);
-                }
-                else
-                {
-                    _isScrubbingPreview = false;
-                    if (_wasPlayingBeforeScrub)
-                        _previewPlayer.Play();
-                }
-            }
-
-            double timeMs = _previewPlayer.CurrentBeatmapMs;
-            _scene.Draw(timeMs, 0, w, h);
-
-            updateImGui((float)dt);
-            DrawPreviewControlsOverlay();
-            renderImGui();
-            return;
-        }
 
         if (_mode == AppMode.Exporting && _exporter != null)
         {
@@ -702,7 +679,8 @@ public sealed class LauncherApp : IDisposable
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1f);
 
         ImGui.Begin("##PreviewBar", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings);
-        if (ImGui.Button(L10n.PreviewBackToMenu))
+        float backButtonWidth = ImGui.CalcTextSize(L10n.PreviewBackToMenu).X + ImGui.GetStyle().FramePadding.X * 2f + UiTheme.S(12f);
+        if (UiTheme.SecondaryButton(L10n.PreviewBackToMenu, new Vector2(backButtonWidth, UiTheme.S(38f))))
             ExitPreview();
         ImGui.SameLine();
         if (_previewPlayer != null && UiTheme.SecondaryButton(_previewPlayer.IsPlaying ? L10n.PreviewPause : L10n.PreviewPlay, Vector2.Zero))
@@ -714,6 +692,234 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.PopStyleColor(2);
         ImGui.PopStyleVar(3);
+    }
+
+    private void OpenPreviewWindow()
+    {
+        if (_activeSession == null) return;
+        if (_previewWindow != null)
+        {
+            _previewWindow.Focus();
+            return;
+        }
+
+        var workArea = Screen.PrimaryScreen?.WorkingArea
+            ?? new System.Drawing.Rectangle(0, 0, 1600, 900);
+        float dpi = UiTheme.Scale <= 0f ? 1f : UiTheme.Scale;
+        int previewWidth = (int)MathF.Round(1280f * dpi);
+        int previewHeight = (int)MathF.Round(720f * dpi);
+        int maxWidth = Math.Max(640, workArea.Width - (int)UiTheme.S(64f));
+        int maxHeight = Math.Max(360, workArea.Height - (int)UiTheme.S(96f));
+        float fit = MathF.Min(1f, MathF.Min(maxWidth / (float)previewWidth, maxHeight / (float)previewHeight));
+        previewWidth = Math.Max(640, (int)MathF.Round(previewWidth * fit));
+        previewHeight = Math.Max(360, (int)MathF.Round(previewHeight * fit));
+
+        var options = WindowOptions.Default with
+        {
+            Size = new Silk.NET.Maths.Vector2D<int>(previewWidth, previewHeight),
+            Position = new Silk.NET.Maths.Vector2D<int>(
+                workArea.X + (workArea.Width - previewWidth) / 2,
+                workArea.Y + (workArea.Height - previewHeight) / 2),
+            Title = L10n.PreviewWindowTitle,
+            VSync = false,
+            IsVisible = true,
+            API = _window.API
+        };
+
+        var preview = Window.Create(options);
+        preview.Load += OnPreviewWindowLoad;
+        preview.Render += OnPreviewWindowRender;
+        preview.Closing += OnPreviewWindowClosing;
+        preview.FramebufferResize += size => _previewGl?.Viewport(0, 0, (uint)size.X, (uint)size.Y);
+
+        _previewWindow = preview;
+        _previewCloseRequested = false;
+
+        // Creating the preview window switches both the GL and ImGui context. Restore the
+        // launcher's contexts so the UI frame that requested the preview can finish drawing.
+        nint launcherImGui = ImGui.GetCurrentContext();
+        preview.Initialize();
+        _window.GLContext?.MakeCurrent();
+        ImGui.SetCurrentContext(launcherImGui);
+        preview.Focus();
+    }
+
+    private unsafe void OnPreviewWindowLoad()
+    {
+        var window = _previewWindow;
+        var session = _activeSession;
+        if (window == null || session == null) return;
+
+        _previewGl = window.CreateOpenGL();
+        _previewInput = window.CreateInput();
+
+        if (window.Native?.Win32 is { } win32)
+            UiTheme.EnableWindowsDarkTitleBar(win32.Hwnd);
+
+        ImGuiController? imgui = null;
+        try
+        {
+            _previewScene = new PlayfieldScene(_previewGl, window.FramebufferSize.X, window.FramebufferSize.Y);
+            _previewSkinRes = new SkinResources(_previewGl, session.SkinData);
+            _previewScene.LoadSession(
+                session.Map,
+                session.Replay,
+                session.Difficulty,
+                session.Simulation,
+                _previewSkinRes,
+                _settings,
+                session.Audio.StartBeatmapMs,
+                session.Audio.EndBeatmapMs);
+
+            imgui = new ImGuiController(_previewGl, window, _previewInput, onConfigureIO: ConfigurePreviewFonts);
+            _previewImgui = imgui;
+            ImGui.SetCurrentContext(imgui.Context);
+            ImGui.GetIO().NativePtr->IniFilename = null;
+            UiTheme.ApplyModernDarkTheme(UiTheme.Scale);
+
+            foreach (var kb in _previewInput.Keyboards)
+                kb.KeyDown += OnKeyDown;
+            foreach (var mouse in _previewInput.Mice)
+                mouse.MouseDown += OnMouseDown;
+        }
+        catch
+        {
+            imgui?.Dispose();
+            _previewImgui = null;
+            _previewScene?.Dispose();
+            _previewScene = null;
+            _previewSkinRes?.Dispose();
+            _previewSkinRes = null;
+            throw;
+        }
+    }
+
+    private void OnPreviewWindowRender(double dt)
+    {
+        var window = _previewWindow;
+        var scene = _previewScene;
+        var imgui = _previewImgui;
+        if (window == null || scene == null || imgui == null) return;
+
+        if (_isScrubbingPreview && _activeSession != null && _previewPlayer != null &&
+            _previewInput != null && _previewInput.Mice.Count > 0)
+        {
+            var mouse = _previewInput.Mice[0];
+            if (mouse.IsButtonPressed(MouseButton.Left))
+            {
+                float winW = Math.Max(1f, window.Size.X);
+                double frac = Math.Clamp(mouse.Position.X / winW, 0.0, 1.0);
+                double targetMs = _activeSession.Audio.StartBeatmapMs +
+                                  frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
+                _previewPlayer.SeekBeatmapMs(targetMs);
+            }
+            else
+            {
+                _isScrubbingPreview = false;
+                if (_wasPlayingBeforeScrub)
+                    _previewPlayer.Play();
+            }
+        }
+
+        if (_previewPlayer != null)
+        {
+            int width = Math.Max(1, window.FramebufferSize.X);
+            int height = Math.Max(1, window.FramebufferSize.Y);
+            double timeMs = _previewPlayer.CurrentBeatmapMs;
+            scene.Draw(timeMs, 0, width, height);
+        }
+
+        imgui.MakeCurrent();
+        imgui.Update((float)dt);
+        DrawPreviewControlsOverlay();
+        imgui.Render();
+        _window.GLContext?.MakeCurrent();
+    }
+
+    private void OnPreviewWindowClosing()
+    {
+        _isScrubbingPreview = false;
+        _previewPlayer?.Dispose();
+        _previewPlayer = null;
+        _previewCloseRequested = true;
+        _mode = AppMode.Launcher;
+    }
+
+    public void ProcessPreviewWindow()
+    {
+        if (_previewCloseRequested)
+            ClosePreviewWindow();
+    }
+
+    public void RenderPreviewWindow()
+    {
+        var window = _previewWindow;
+        if (window == null || _previewCloseRequested) return;
+        window.DoRender();
+    }
+
+    private void ClosePreviewWindow()
+    {
+        var window = _previewWindow;
+        if (window == null)
+        {
+            _previewCloseRequested = false;
+            return;
+        }
+
+        _previewWindow = null;
+        _previewCloseRequested = false;
+        _isScrubbingPreview = false;
+        _previewPlayer?.Dispose();
+        _previewPlayer = null;
+
+        try { window.GLContext?.MakeCurrent(); } catch { }
+
+        _previewImgui?.Dispose();
+        _previewImgui = null;
+        _previewInput?.Dispose();
+        _previewInput = null;
+        _previewScene?.Dispose();
+        _previewScene = null;
+        _previewSkinRes?.Dispose();
+        _previewSkinRes = null;
+        _previewGl?.Dispose();
+        _previewGl = null;
+
+        try { window.Dispose(); } catch { }
+
+        _window.GLContext?.MakeCurrent();
+        _mode = AppMode.Launcher;
+        _window.Focus();
+    }
+
+    private static unsafe void ConfigurePreviewFonts()
+    {
+        float dpiScale = UiTheme.Scale <= 0f ? 1f : UiTheme.Scale;
+        string fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+        string semiboldPath = Path.Combine(fontsDir, "seguisb.ttf");
+        string regularPath = Path.Combine(fontsDir, "segoeui.ttf");
+        string bodyPath = File.Exists(semiboldPath) ? semiboldPath : regularPath;
+        if (!File.Exists(bodyPath)) return;
+
+        var io = ImGui.GetIO();
+        io.Fonts.Clear();
+        var ranges = io.Fonts.GetGlyphRangesCyrillic();
+        ImFontConfig* rawCfg = ImGuiNative.ImFontConfig_ImFontConfig();
+        try
+        {
+            var cfg = new ImFontConfigPtr(rawCfg);
+            cfg.OversampleH = 3;
+            cfg.OversampleV = 1;
+            cfg.PixelSnapH = true;
+            cfg.RasterizerMultiply = 1.15f;
+            cfg.GlyphOffset = new Vector2(0f, -MathF.Round(1f * dpiScale));
+            io.Fonts.AddFontFromFileTTF(bodyPath, MathF.Round(18f * dpiScale), cfg, ranges);
+        }
+        finally
+        {
+            ImGuiNative.ImFontConfig_destroy(rawCfg);
+        }
     }
 
     private void DrawLauncherUi(int w, int h)
@@ -1531,7 +1737,8 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelFps);
-        ImGui.SameLine(UiTheme.S(120f));
+        float fpsLabelOffset = ImGui.GetStyle().WindowPadding.X + ImGui.CalcTextSize(L10n.LabelFps).X + ImGui.GetStyle().ItemSpacing.X;
+        ImGui.SameLine(MathF.Max(UiTheme.S(120f), fpsLabelOffset));
         for (int i = 0; i < FpsPresets.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
@@ -1572,8 +1779,9 @@ public sealed class LauncherApp : IDisposable
         }
 
         int cq = _settings.Quality;
+        ImGui.TextColored(UiTheme.TextSecondary, $"{L10n.SliderQuality}: {cq}");
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderInt("##Quality", ref cq, 12, 32, $"{L10n.SliderQuality}: %d"))
+        if (ImGui.SliderInt("##Quality", ref cq, 12, 32, ""))
             _settings.Quality = cq;
         if (ImGui.IsItemDeactivatedAfterEdit())
             _settings.Save();
@@ -1600,14 +1808,14 @@ public sealed class LauncherApp : IDisposable
 
         // Right card: Batch Render Queue
         UiTheme.BeginCard("##QueueCard", new Vector2(0, midCardH), padding: 14f);
-        float qRightBtnsW = UiTheme.S(168f);
+        float qRightBtnsW = UiTheme.S(186f);
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.QueueTitle(_renderQueue.Count));
         ImGui.SameLine(MathF.Max(UiTheme.S(120f), ImGui.GetContentRegionAvail().X - qRightBtnsW));
 
         bool canAddQueue = _selectedReplay != null && _selectedBeatmapExists && _mode == AppMode.Launcher;
         ImGui.BeginDisabled(!canAddQueue);
-        if (UiTheme.SecondaryButton($"{L10n.BtnAddToQueue}##AddQ", UiTheme.S(86f, 26f)))
+        if (UiTheme.SecondaryButton($"{L10n.BtnAddToQueue}##AddQ", UiTheme.S(106f, 26f)))
             AddCurrentReplayToQueue();
         ImGui.EndDisabled();
         ImGui.SameLine();
@@ -2157,6 +2365,8 @@ public sealed class LauncherApp : IDisposable
             try
             {
                 AppUpdater.LaunchSilentInstaller(installerPath);
+                if (_mode == AppMode.Preview)
+                    ExitPreview();
                 _window.Close();
                 return;
             }
@@ -2188,6 +2398,8 @@ public sealed class LauncherApp : IDisposable
             _pendingPrepared = null;
         }
         if (session == null) return;
+
+        ClosePreviewWindow();
 
         _activeSkinRes?.Dispose();
         _activeSkinRes = new SkinResources(_gl, session.SkinData);
@@ -2245,6 +2457,7 @@ public sealed class LauncherApp : IDisposable
             _previewPlayer = new PreviewPlayer(session.Audio);
             _previewPlayer.Play();
             _mode = AppMode.Preview;
+            OpenPreviewWindow();
         }
     }
 
@@ -2253,6 +2466,7 @@ public sealed class LauncherApp : IDisposable
         _isScrubbingPreview = false;
         _previewPlayer?.Dispose();
         _previewPlayer = null;
+        _previewCloseRequested = true;
         _mode = AppMode.Launcher;
     }
 
@@ -2303,6 +2517,7 @@ public sealed class LauncherApp : IDisposable
     {
         try { _updateCts?.Cancel(); } catch { }
         _updateCts?.Dispose();
+        ClosePreviewWindow();
         _cardBgTexture?.Dispose();
         _previewPlayer?.Dispose();
         _exporter?.Dispose();

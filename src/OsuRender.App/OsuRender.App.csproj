@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\OsuRender.Core\OsuRender.Core.csproj" />
+    <InternalsVisibleTo Include="OsuRender.Tests" />
   </ItemGroup>
 
   <ItemGroup>

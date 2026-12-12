@@ -417,23 +417,27 @@ public sealed class PlayfieldScene : IDisposable
         Vector2 pos = circle.StackedPosition(_diff!.StackOffset);
         float alpha = ComputeAppearAlpha(circle.Time, timeMs, preempt, fadeIn);
         float scale = 1f;
-        float numAlpha = 1f;
+        float numberAlpha = 1f;
 
         if (_sim!.ObjectJudgements.TryGetValue(circle, out var j))
         {
             if (timeMs >= j.Time)
             {
                 double post = timeMs - j.Time;
-                    if (j.Result == HitResult.Miss)
-                    {
-                        if (post > 160.0) return;
-                        alpha *= (float)(1.0 - post / 160.0);
-                        numAlpha = alpha;
-                    }
-                    else
-                    {
-                        return;
-                    }
+                if (j.Result == HitResult.Miss)
+                {
+                    if (post > 160.0) return;
+                    alpha *= (float)(1.0 - post / 160.0);
+                    numberAlpha = alpha;
+                }
+                else
+                {
+                    if (post > 200.0) return;
+                    float t = (float)(post / 200.0);
+                    alpha *= 1f - t;
+                    numberAlpha = 0f;
+                    scale = 1f + 0.40f * t;
+                }
             }
         }
         else if (timeMs > circle.Time + _diff.HitWindow50)
@@ -453,7 +457,7 @@ public sealed class PlayfieldScene : IDisposable
 
         pos.X += GetShakeOffset(circle, timeMs);
 
-        DrawCircleSprites(pos, diameter * scale, comboCol, alpha, circle.ComboNumber, isSliderHead: false, numberAlpha: alpha * numAlpha);
+        DrawCircleSprites(pos, diameter * scale, comboCol, alpha, circle.ComboNumber, isSliderHead: false, numberAlpha: alpha * numberAlpha);
 
         // First object shows approach circle even under Hidden
         if ((!hidden || isFirstObject) && timeMs <= circle.Time && (!_sim.ObjectJudgements.TryGetValue(circle, out var j2) || timeMs < j2.Time))
@@ -660,14 +664,16 @@ public sealed class PlayfieldScene : IDisposable
             }
         }
 
-        // Slider head circle (disappears cleanly on hit without post-hit flash ring)
+        // Slider head fades and expands briefly after judgement, like osu!stable.
         double headHitTime = _sliderHeadHitTimes.TryGetValue(slider, out double recordedHeadTime)
             ? recordedHeadTime
             : slider.Time;
 
-        if (timeMs <= headHitTime)
+        if (timeMs <= headHitTime + 180.0)
         {
             float headAlpha = alpha;
+            float headScale = 1f;
+            float headNumberAlpha = 1f;
 
             if (hidden && timeMs >= slider.Time - preempt * 0.6)
             {
@@ -675,11 +681,18 @@ public sealed class PlayfieldScene : IDisposable
                 double fadeEnd = slider.Time - preempt * 0.3;
                 headAlpha *= 1f - (float)Math.Clamp((timeMs - fadeStart) / Math.Max(1.0, fadeEnd - fadeStart), 0.0, 1.0);
             }
+            if (timeMs > headHitTime)
+            {
+                float t = (float)Math.Clamp((timeMs - headHitTime) / 160.0, 0.0, 1.0);
+                headAlpha *= 1f - t;
+                headScale = 1f + 0.35f * t;
+                headNumberAlpha = 0f;
+            }
             if (headAlpha > 0.005f)
             {
                 Vector2 headPos = slider.StackedPosition(_diff!.StackOffset);
                 headPos.X += GetShakeOffset(slider, timeMs);
-                DrawCircleSprites(headPos, diameter, comboCol, headAlpha, slider.ComboNumber, isSliderHead: true, numberAlpha: headAlpha);
+                DrawCircleSprites(headPos, diameter * headScale, comboCol, headAlpha, slider.ComboNumber, isSliderHead: true, numberAlpha: headAlpha * headNumberAlpha);
             }
         }
 
@@ -1043,9 +1056,11 @@ public sealed class PlayfieldScene : IDisposable
 
             if (useContinuous)
             {
-                double trailSpanMs = 145.0 * _settings.CursorTrailLength;
-                const int timeSamples = 48;
-                float spacing = MathF.Max(2.5f, MathF.Min(baseW, baseH) * 0.16f);
+                // Smooth trail (osu!'s cursormiddle style): long fade, dense distance-based
+                // interpolation so the path is a solid ribbon instead of separate stamps.
+                double trailSpanMs = (hasMiddle ? 500.0 : 420.0) * _settings.CursorTrailLength;
+                const int timeSamples = 64;
+                float spacing = MathF.Max(2.5f, MathF.Min(baseW, baseH) * 0.10f);
 
                 _trailPoints.Clear();
                 Vector2 prevPos = pos;
@@ -1053,7 +1068,7 @@ public sealed class PlayfieldScene : IDisposable
                 for (int s = 1; s <= timeSamples; s++)
                 {
                     double targetT = timeMs - (s / (double)timeSamples) * trailSpanMs;
-                    Vector2 curPos = SampleReplayBackward(frames, targetT, ref frameCursor);
+                    Vector2 curPos = SampleReplayAtWithCursor(frames, targetT, ref frameCursor);
                     float frac0 = 1f - (float)((s - 1) / (double)(timeSamples + 1));
                     float frac1 = 1f - (float)(s / (double)(timeSamples + 1));
                     float dist = Vector2.Distance(prevPos, curPos);
@@ -1062,35 +1077,36 @@ public sealed class PlayfieldScene : IDisposable
                     {
                         float u = k / (float)subSteps;
                         _trailPoints.Add((Vector2.Lerp(prevPos, curPos, u), frac0 + (frac1 - frac0) * u));
-                        if (_trailPoints.Count >= 180) break;
+                        if (_trailPoints.Count >= 280) break;
                     }
                     prevPos = curPos;
-                    if (_trailPoints.Count >= 180) break;
+                    if (_trailPoints.Count >= 280) break;
                 }
 
                 for (int i = _trailPoints.Count - 1; i >= 0; i--)
                 {
                     var (tPos, frac) = _trailPoints[i];
-                    float a = hasMiddle ? frac * 0.85f : frac * frac * 0.38f;
-                    float sizeMul = hasMiddle ? 1.0f : (0.78f + 0.22f * frac);
+                    float a = hasMiddle ? frac * 0.85f : MathF.Pow(frac, 1.25f) * 0.55f;
+                    float sizeMul = hasMiddle ? 1.0f : (0.80f + 0.20f * frac);
                     _batch.Draw(trailTex, tPos, new Vector2(baseW * sizeMul, baseH * sizeMul),
-                        new Vector4(1, 1, 1, a), trailRot, additive: false);
+                        new Vector4(1, 1, 1, a), trailRot, additive: hasMiddle);
                 }
             }
             else
             {
-                // Authentic osu!stable discrete ~60 Hz time-spaced trail with additive blending
-                double trailSpanMs = 150.0 * _settings.CursorTrailLength;
-                int dotCount = Math.Clamp((int)Math.Round(trailSpanMs / 16.6667), 2, 24);
+                // osu!stable's disjoint trail: one stamp per 60 Hz sample, 150 ms linear
+                // fade, no movement interpolation, normal alpha blending. The stamps overlap
+                // while moving slowly and visibly separate on fast flicks, exactly like stable.
+                double fadeMs = 150.0 * _settings.CursorTrailLength;
+                int stampCount = Math.Clamp((int)Math.Round(fadeMs / (1000.0 / 60.0)), 1, 64);
                 int frameCursor = loIndex;
-                for (int s = dotCount; s >= 1; s--)
+                for (int s = stampCount; s >= 1; s--)
                 {
-                    double targetT = timeMs - (s / (double)dotCount) * trailSpanMs;
-                    Vector2 dotPos = SampleReplayBackward(frames, targetT, ref frameCursor);
-                    float frac = 1f - (float)s / (dotCount + 1);
-                    float a = frac * 0.72f;
-                    _batch.Draw(trailTex, dotPos, new Vector2(baseW, baseH),
-                        new Vector4(1, 1, 1, a), trailRot, additive: true);
+                    double targetT = timeMs - s * (fadeMs / stampCount);
+                    Vector2 trailPos = SampleReplayAtWithCursor(frames, targetT, ref frameCursor);
+                    float alpha = 1f - (float)s / (stampCount + 1);
+                    _batch.Draw(trailTex, trailPos, new Vector2(baseW, baseH),
+                        new Vector4(1, 1, 1, alpha), trailRot, additive: false);
                 }
             }
         }
@@ -1226,8 +1242,9 @@ public sealed class PlayfieldScene : IDisposable
         return (Vector2.Lerp(new Vector2(f0.X, f0.Y), new Vector2(f1.X, f1.Y), t), f0.Keys, lo);
     }
 
-    private static Vector2 SampleReplayBackward(List<ReplayFrame> frames, double timeMs, ref int cursor)
+    internal static Vector2 SampleReplayAtWithCursor(List<ReplayFrame> frames, double timeMs, ref int cursor)
     {
+        if (frames.Count == 0) return Vector2.Zero;
         if (timeMs <= frames[0].Time)
         {
             cursor = 0;
@@ -1239,8 +1256,11 @@ public sealed class PlayfieldScene : IDisposable
             return new Vector2(frames[^1].X, frames[^1].Y);
         }
 
+        cursor = Math.Clamp(cursor, 0, frames.Count - 2);
         while (cursor > 0 && frames[cursor].Time > timeMs)
             cursor--;
+        while (cursor < frames.Count - 1 && frames[cursor + 1].Time <= timeMs)
+            cursor++;
 
         int hi = Math.Min(cursor + 1, frames.Count - 1);
         var f0 = frames[cursor];

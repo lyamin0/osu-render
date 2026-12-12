@@ -148,6 +148,7 @@ public static class Program
             IInputContext? input = null;
             LauncherApp? app = null;
             UiFonts? uiFonts = null;
+            bool cleanedUp = false;
             int frameCounter = 0;
             int readyFrames = 0;
             var startSw = System.Diagnostics.Stopwatch.StartNew();
@@ -229,8 +230,10 @@ public static class Program
 
             window.Render += dt =>
             {
-                if (gl == null || imgui == null || app == null) return;
+                if (cleanedUp || gl == null || imgui == null || app == null) return;
+                ImGui.SetCurrentContext(imgui.Context);
                 app.PumpPendingActivation();
+                if (cleanedUp || window.IsClosing) return;
                 app.RenderFrame(dt, d => imgui.Update(d), () => imgui.Render());
                 frameCounter++;
 
@@ -265,6 +268,8 @@ public static class Program
 
             window.Closing += () =>
             {
+                if (cleanedUp) return;
+                cleanedUp = true;
                 if (!isHeadless)
                     settings.Save();
                 app?.Dispose();
@@ -273,7 +278,36 @@ public static class Program
                 gl?.Dispose();
             };
 
-            window.Run();
+            window.Initialize();
+            while (!window.IsClosing)
+            {
+                window.DoEvents();
+                app?.ProcessPreviewWindow();
+
+                if (!window.IsClosing)
+                    window.DoUpdate();
+                if (!window.IsClosing)
+                    window.DoRender();
+
+                if (!window.IsClosing)
+                {
+                    app?.RenderPreviewWindow();
+                    app?.ProcessPreviewWindow();
+                    if (imgui != null)
+                        ImGui.SetCurrentContext(imgui.Context);
+                }
+            }
+
+            if (!cleanedUp)
+            {
+                cleanedUp = true;
+                if (!isHeadless)
+                    settings.Save();
+                app?.Dispose();
+                imgui?.Dispose();
+                input?.Dispose();
+                gl?.Dispose();
+            }
         }
         catch (Exception ex)
         {
