@@ -124,7 +124,9 @@ public sealed class HudRenderer
         bool isPortrait = height > width;
         float uiScale = isPortrait ? width / 920f : height / 1080f;
         float osuScale = isPortrait ? width / 768f : height / 768f;
-        float pfScale = MathF.Min((height * 0.80f) / 384f, (width * (isPortrait ? 0.96f : 0.92f)) / 512f);
+        float pfScale = isPortrait
+            ? MathF.Min((height * 0.72f) / 384f, (width * 0.80f) / 512f)
+            : MathF.Min((height * 0.80f) / 384f, (width * 0.92f) / 512f);
         float pfH = 384f * pfScale;
         float pfTop = (height - pfH) * 0.5f + height * 0.015f;
         float pfBottom = pfTop + pfH;
@@ -153,9 +155,10 @@ public sealed class HudRenderer
         }
         _lastTimeMs = beatmapTimeMs;
 
-        // Results Screen visibility + smooth fade-out of gameplay HUD underneath
+        // Results Screen visibility + smooth fade-out of gameplay HUD underneath (only if replay completed the map)
         double mapEnd = map.HitObjects.Count > 0 ? map.HitObjects[^1].EndTime : 0;
-        float resultsAlpha = beatmapTimeMs > mapEnd + 1600.0
+        bool reachedMapEnd = replay.Frames.Count == 0 || replay.Frames[^1].Time >= mapEnd - 1500.0;
+        float resultsAlpha = reachedMapEnd && beatmapTimeMs > mapEnd + 1600.0
             ? (float)Math.Clamp((beatmapTimeMs - (mapEnd + 1600.0)) / 500.0, 0.0, 1.0)
             : 0f;
         float hudAlpha = 1f - resultsAlpha;
@@ -326,7 +329,7 @@ public sealed class HudRenderer
             float pillGap = (isPortrait ? 8f : 6f) * uiScale;
             float clusterMinW = pillW * 3f + pillGap * 2f;
             float clusterY = isPortrait
-                ? MathF.Max(190f * uiScale, pfTop - 156f * uiScale)
+                ? MathF.Max(186f * uiScale, pfTop - 178f * uiScale)
                 : (settings.ShowPlayerName ? scorebarBottomY + 52f * uiScale : scorebarBottomY + 6f * uiScale);
 
             if (settings.ShowLivePp)
@@ -378,7 +381,7 @@ public sealed class HudRenderer
         float graphW = (isPortrait ? 380f : 280f) * uiScale;
         float graphH = (isPortrait ? 36f : 30f) * uiScale;
         float gx = (width - graphW) * 0.5f;
-        float gy = isPortrait ? pfBottom + 210f * uiScale : height - 104f * uiScale;
+        float gy = isPortrait ? pfBottom + 232f * uiScale : height - 104f * uiScale;
         float step = graphW / strains.Length;
 
         batch.DrawRect(new Vector2(gx - 4f * uiScale, gy - 4f * uiScale),
@@ -431,7 +434,7 @@ public sealed class HudRenderer
         float hudAlpha)
     {
         float cx = width * 0.5f;
-        float cy = isPortrait ? pfBottom + 158f * uiScale : height - 56f * uiScale;
+        float cy = isPortrait ? pfBottom + 180f * uiScale : height - 56f * uiScale;
         float halfW = (isPortrait ? 230f : 160f) * uiScale;
         float barH = (isPortrait ? 8f : 6f) * uiScale;
 
@@ -576,7 +579,7 @@ public sealed class HudRenderer
                 float keyW = keyTex!.LogicalWidth * koScale;
                 float keyH = keyTex.LogicalHeight * koScale;
                 float startX = width * 0.5f - slotStep * 1.5f;
-                float cy = pfBottom + 76f * uiScale;
+                float cy = pfBottom + 96f * uiScale;
                 Vector4 textCol = skin.Data.Config.InputOverlayText?.ToVector4(hudAlpha) ?? white;
 
                 DrawSkinKeySlot(batch, text, keyTex, startX + 0 * slotStep, cy, keyW, keyH, "K1", snap.K1, snap.K1Down, kCol, textCol, white, uiScale);
@@ -614,7 +617,7 @@ public sealed class HudRenderer
             float pGap = 10f * uiScale;
             float totalW = 4 * pBoxSize + 3 * pGap;
             float startX = (width - totalW) * 0.5f;
-            float py = pfBottom + 50f * uiScale;
+            float py = pfBottom + 70f * uiScale;
             DrawFallbackKeySlot(batch, text, startX + (pBoxSize + pGap) * 0, py, pBoxSize, "K1", snap.K1, snap.K1Down, kCol, uiScale, hudAlpha);
             DrawFallbackKeySlot(batch, text, startX + (pBoxSize + pGap) * 1, py, pBoxSize, "K2", snap.K2, snap.K2Down, kCol, uiScale, hudAlpha);
             DrawFallbackKeySlot(batch, text, startX + (pBoxSize + pGap) * 2, py, pBoxSize, "M1", snap.M1, snap.M1Down, mCol, uiScale, hudAlpha);

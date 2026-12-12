@@ -40,7 +40,7 @@ public static class Program
         get
         {
             var v = typeof(Program).Assembly.GetName().Version;
-            if (v == null) return "1.4.0";
+            if (v == null) return "1.4.1";
             return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
     }
@@ -508,7 +508,8 @@ public static class Program
         var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, settings.UseBeatmapSkin);
         var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
             settings.MusicVolume, settings.HitsoundVolume, settings.UseBeatmapHitsounds,
-            skinData.Config.LayeredHitSounds);
+            skinData.Config.LayeredHitSounds,
+            replayEndBeatmapMs: replay.Frames.Count > 0 ? replay.Frames[^1].Time : (double?)null);
 
         GlfwWindowing.RegisterPlatform();
         var options = WindowOptions.Default with

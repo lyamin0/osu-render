@@ -237,7 +237,9 @@ public sealed class PlayfieldScene : IDisposable
         _batch.Flush();
 
         // 2. Playfield projection (512x384 osu!pixels -> screen, safely clamped for 9:16 vertical layouts too)
-        float pfScale = MathF.Min((height * 0.80f) / 384f, (width * (height > width ? 0.96f : 0.92f)) / 512f);
+        float pfScale = height > width
+            ? MathF.Min((height * 0.72f) / 384f, (width * 0.80f) / 512f)
+            : MathF.Min((height * 0.80f) / 384f, (width * 0.92f) / 512f);
         float pfWidth = 512f * pfScale;
         float pfHeight = 384f * pfScale;
         float pfLeft = (width - pfWidth) * 0.5f;
@@ -347,11 +349,11 @@ public sealed class PlayfieldScene : IDisposable
             _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
             _batch.Begin(screenProj);
 
-            float pfScale = MathF.Min((height * 0.80f) / 384f, (width * 0.96f) / 512f);
+            float pfScale = MathF.Min((height * 0.72f) / 384f, (width * 0.80f) / 512f);
             float pfW = 512f * pfScale;
             float pfH = 384f * pfScale;
             float pfTop = (height - pfH) * 0.5f + height * 0.015f;
-            float pad = pfScale * 18f;
+            float pad = MathF.Min(pfScale * 44f, MathF.Max(8f, (width - pfW - 28f) * 0.5f));
             _batch.Draw(
                 _batch.WhiteTexture,
                 new Vector2(width * 0.5f, pfTop + pfH * 0.5f),

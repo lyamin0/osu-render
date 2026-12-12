@@ -122,7 +122,15 @@ public static class L10n
         "Выберите реплей слева или перетащите .osr файл в окно.");
     public static string StatAccuracy => Pick("ACCURACY", "ТОЧНОСТЬ");
     public static string StatMaxCombo => Pick("MAX COMBO", "МАКС. КОМБО");
-    public static string LabelScore(int score) => Pick($"Score: {score:N0}", $"Счёт: {score:N0}");
+    public static string LabelScore(int score) => Pick(
+        string.Create(CultureInfo.InvariantCulture, $"Score: {score:N0}"),
+        string.Create(CultureInfo.InvariantCulture, $"Счёт: {score:N0}"));
+    public static string LabelPp(double pp) => Pick(
+        string.Create(CultureInfo.InvariantCulture, $"PP: {pp:0} pp"),
+        string.Create(CultureInfo.InvariantCulture, $"PP: {pp:0} pp"));
+    public static string LabelPpPending => "PP: ...";
+    public static string LabelDuration(string mmss) => Pick($"Duration: {mmss}", $"Длительность: {mmss}");
+    public static string LabelDurationPending => Pick("Duration: ...", "Длительность: ...");
     public static string LabelDate(DateTime localTime) => Pick(
         $"Date: {localTime.ToString("yyyy-MM-dd HH\\:mm", CultureInfo.InvariantCulture)}",
         $"Дата: {localTime.ToString("yyyy-MM-dd HH\\:mm", CultureInfo.InvariantCulture)}");

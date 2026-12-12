@@ -138,6 +138,8 @@ public sealed class LauncherApp : IDisposable
     private volatile bool _selectionLoading;
     private string _selectedReplayTitle = string.Empty;
     private double _selectedReplayStars;
+    private double _selectedReplayPp;
+    private double _selectedReplayDurationSec;
     private int _selectedReplayIndex = -1;
 
     // Preview thumbnail of the currently selected beatmap's background
@@ -494,6 +496,8 @@ public sealed class LauncherApp : IDisposable
         _selectedReplayTitle = entry.BeatmapTitle;
         SetSelectedBeatmapPath(entry.BeatmapPath);
         _selectedReplayStars = entry.StarRating;
+        _selectedReplayPp = 0.0;
+        _selectedReplayDurationSec = 0.0;
 
         Task.Run(() => ReplayParser.ParseFile(entry.FilePath)).ContinueWith(t =>
         {
@@ -509,8 +513,8 @@ public sealed class LauncherApp : IDisposable
                 _selectedReplay = t.Result;
                 if (!_selectedBeatmapExists)
                     ResolveSelectedReplayBeatmap();
-                else if (_selectedReplayStars <= 0.0 && _selectedReplayBeatmapPath != null)
-                    QueueStarRatingCalc(_selectedReplayBeatmapPath, _selectedReplay.Mods);
+                else if (_selectedReplayBeatmapPath != null)
+                    QueueSelectedReplayMetricsCalc(_selectedReplayBeatmapPath, _selectedReplay);
                 QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
                 UpdateDefaultOutputName();
             });
@@ -528,12 +532,14 @@ public sealed class LauncherApp : IDisposable
         if (_selectedReplay == null) return;
         string md5 = _selectedReplay.BeatmapMd5;
         _selectedReplayStars = 0.0;
+        _selectedReplayPp = 0.0;
+        _selectedReplayDurationSec = 0.0;
 
         if (_droppedBeatmapsByMd5.TryGetValue(md5, out var dropped))
         {
             SetSelectedBeatmapPath(dropped);
             _selectedReplayTitle = _droppedTitlesByMd5.TryGetValue(md5, out var title) ? title : Path.GetFileNameWithoutExtension(dropped);
-            QueueStarRatingCalc(dropped, _selectedReplay.Mods);
+            QueueSelectedReplayMetricsCalc(dropped, _selectedReplay);
         }
         else
         {
@@ -543,8 +549,7 @@ public sealed class LauncherApp : IDisposable
             {
                 _selectedReplayTitle = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
                 _selectedReplayStars = entry.GetStarRating(_selectedReplay.Mods);
-                if (_selectedReplayStars <= 0.0)
-                    QueueStarRatingCalc(libPath, _selectedReplay.Mods);
+                QueueSelectedReplayMetricsCalc(libPath, _selectedReplay);
             }
             else
                 _selectedReplayTitle = L10n.BeatmapNotFoundMd5(md5);
@@ -553,21 +558,39 @@ public sealed class LauncherApp : IDisposable
         UpdateDefaultOutputName();
     }
 
-    private void QueueStarRatingCalc(string mapPath, Mods mods)
+    private void QueueSelectedReplayMetricsCalc(string mapPath, Replay replay)
     {
         if (string.IsNullOrEmpty(mapPath) || !File.Exists(mapPath)) return;
         string capturedPath = mapPath;
+        Replay capturedReplay = replay;
         Task.Run(() =>
         {
             try
             {
                 var map = BeatmapParser.ParseFile(capturedPath);
-                DifficultyMods.PrepareBeatmapForMods(map, mods);
-                double sr = OsuDifficultyCalculator.Calculate(map, mods).StarRating;
+                var diff = DifficultyMods.PrepareBeatmapForMods(map, capturedReplay.Mods);
+                var attrs = OsuDifficultyCalculator.Calculate(map, capturedReplay.Mods);
+                var perf = OsuPerformanceCalculator.Calculate(
+                    attrs, map, capturedReplay.Mods,
+                    capturedReplay.Count300, capturedReplay.Count100, capturedReplay.Count50, capturedReplay.CountMiss,
+                    capturedReplay.MaxCombo, legacyTotalScore: capturedReplay.TotalScore);
+
+                double firstMs = map.HitObjects.Count > 0 ? Math.Min(0.0, map.HitObjects[0].Time - diff.PreemptMs - 500.0) : 0.0;
+                double mapEndMs = map.HitObjects.Count > 0 ? map.HitObjects[^1].EndTime : 0.0;
+                double endMs = capturedReplay.Frames.Count > 0 && capturedReplay.Frames[^1].Time < mapEndMs - 1500.0
+                    ? Math.Max(firstMs + 1000.0 * diff.ClockRate, capturedReplay.Frames[^1].Time)
+                    : mapEndMs;
+                double durSec = Math.Max(0.0, (endMs - firstMs) / Math.Max(0.25, diff.ClockRate) / 1000.0);
+
                 _uiActions.Enqueue(() =>
                 {
-                    if (_selectedReplayBeatmapPath == capturedPath)
-                        _selectedReplayStars = sr;
+                    if (_selectedReplayBeatmapPath == capturedPath && ReferenceEquals(_selectedReplay, capturedReplay))
+                    {
+                        if (_selectedReplayStars <= 0.0)
+                            _selectedReplayStars = attrs.StarRating;
+                        _selectedReplayPp = perf.Total;
+                        _selectedReplayDurationSec = durSec;
+                    }
                 });
             }
             catch { }
@@ -1550,7 +1573,20 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.Spacing();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelScore(_selectedReplay.TotalScore));
+        ImGui.SameLine(MathF.Max(UiTheme.S(160f), cardW * 0.54f));
+        string ppText = _selectedReplayPp > 0.5 ? L10n.LabelPp(_selectedReplayPp) : L10n.LabelPpPending;
+        ImGui.TextColored(UiTheme.AccentCyan, ppText);
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelDate(_selectedReplay.Timestamp.ToLocalTime()));
+        if (_selectedReplayDurationSec > 0.5)
+        {
+            int durTotal = Math.Max(0, (int)Math.Round(_selectedReplayDurationSec));
+            string durStr = $"{durTotal / 60}:{durTotal % 60:D2}";
+            ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelDuration(durStr));
+        }
+        else if (_selectedBeatmapExists)
+        {
+            ImGui.TextColored(UiTheme.TextMuted, L10n.LabelDurationPending);
+        }
         ImGui.Spacing();
 
         bool hasMap = _selectedBeatmapExists;
@@ -1819,7 +1855,7 @@ public sealed class LauncherApp : IDisposable
         // Middle 2-column row: Left = Codec & Motion Blur, Right = Batch Queue
         float colGap = UiTheme.S(12f);
         float leftCardW = MathF.Floor((ImGui.GetContentRegionAvail().X - colGap) * 0.52f);
-        float midCardH = UiTheme.S(186f);
+        float midCardH = UiTheme.S(202f);
 
         UiTheme.BeginCard("##CodecCard", new Vector2(leftCardW, midCardH), padding: 14f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 6f));
@@ -1870,10 +1906,10 @@ public sealed class LauncherApp : IDisposable
 
         // Right card: Batch Render Queue
         UiTheme.BeginCard("##QueueCard", new Vector2(0, midCardH), padding: 14f);
-        float qRightBtnsW = UiTheme.S(186f);
+        float qRightBtnsW = UiTheme.S(200f);
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.QueueTitle(_renderQueue.Count));
-        ImGui.SameLine(MathF.Max(UiTheme.S(120f), ImGui.GetContentRegionAvail().X - qRightBtnsW));
+        ImGui.SameLine(MathF.Max(UiTheme.S(120f), ImGui.GetWindowWidth() - qRightBtnsW - UiTheme.S(14f)));
 
         bool canAddQueue = _selectedReplay != null && _selectedBeatmapExists && _mode == AppMode.Launcher;
         ImGui.BeginDisabled(!canAddQueue);
@@ -1882,7 +1918,7 @@ public sealed class LauncherApp : IDisposable
         ImGui.EndDisabled();
         ImGui.SameLine();
         ImGui.BeginDisabled(_renderQueue.Count == 0 || _mode != AppMode.Launcher);
-        if (UiTheme.Button($"{L10n.BtnClearQueue}##ClrQ", UiTheme.S(72f, 26f)))
+        if (UiTheme.Button($"{L10n.BtnClearQueue}##ClrQ", UiTheme.S(86f, 26f)))
             _renderQueue.Clear();
         ImGui.EndDisabled();
 
@@ -2008,15 +2044,15 @@ public sealed class LauncherApp : IDisposable
                 if (!File.Exists(path)) continue;
                 shown++;
                 ImGui.PushID(i);
-                float btnOpenW = UiTheme.S(68f);
-                float btnDirW = UiTheme.S(68f);
+                float btnOpenW = UiTheme.S(84f);
+                float btnDirW = UiTheme.S(76f);
                 float textMaxW = MathF.Max(UiTheme.S(120f), ImGui.GetContentRegionAvail().X - btnOpenW - btnDirW - UiTheme.S(16f));
                 string name = Path.GetFileName(path);
                 if (name.Length > 58) name = name[..55] + "...";
 
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted(name);
-                ImGui.SameLine(MathF.Max(UiTheme.S(140f), ImGui.GetWindowWidth() - btnOpenW - btnDirW - UiTheme.S(28f)));
+                ImGui.SameLine(MathF.Max(UiTheme.S(140f), ImGui.GetWindowWidth() - btnOpenW - btnDirW - UiTheme.S(22f)));
                 if (UiTheme.SecondaryButton($"{L10n.BtnOpenShort}##RecOpen", new Vector2(btnOpenW, UiTheme.S(24f))))
                 {
                     try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
@@ -2373,7 +2409,8 @@ public sealed class LauncherApp : IDisposable
             var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
             var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
                 _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds,
-                skinData.Config.LayeredHitSounds);
+                skinData.Config.LayeredHitSounds,
+                replayEndBeatmapMs: replay.Frames.Count > 0 ? replay.Frames[^1].Time : (double?)null);
 
             string resolvedCodec = VideoExporter.ResolveCodec(item.Codec);
             string wavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
@@ -2463,7 +2500,8 @@ public sealed class LauncherApp : IDisposable
             var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
             var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
                 _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds,
-                skinData.Config.LayeredHitSounds);
+                skinData.Config.LayeredHitSounds,
+                replayEndBeatmapMs: replay.Frames.Count > 0 ? replay.Frames[^1].Time : (double?)null);
 
             string? wavPath = null;
             string? resolvedCodec = null;

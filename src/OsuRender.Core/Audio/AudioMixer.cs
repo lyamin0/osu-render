@@ -85,7 +85,8 @@ public static class AudioMixer
         float hitsoundVolume,
         bool useBeatmapHitsounds,
         bool layeredHitSounds = true,
-        double resultsTailRealSec = 6.5)
+        double resultsTailRealSec = 6.5,
+        double? replayEndBeatmapMs = null)
     {
         double clockRate = mods.ClockRate();
         string? musicPath = FindFileCaseInsensitive(map.DirectoryPath, map.AudioFilename);
@@ -96,11 +97,18 @@ public static class AudioMixer
         double musicBeatmapMs = musicSamples.Length / (double)(SampleRate * Channels) * 1000.0 * clockRate;
         double firstObjStart = map.HitObjects.Count > 0 ? map.HitObjects[0].Time - preemptMs - 500.0 : 0.0;
         double startBeatmapMs = Math.Min(0.0, Math.Min(-map.AudioLeadIn, firstObjStart));
+        double mapLastObjEnd = map.HitObjects.Count > 0 ? map.HitObjects[^1].EndTime : 0.0;
         double minTailRealSec = Math.Max(0.0, resultsTailRealSec);
         double lastObjEnd = map.HitObjects.Count > 0
-            ? map.HitObjects[^1].EndTime + minTailRealSec * 1000.0 * clockRate
+            ? mapLastObjEnd + minTailRealSec * 1000.0 * clockRate
             : 5000.0;
         double endBeatmapMs = Math.Max(musicBeatmapMs, lastObjEnd);
+
+        bool endedEarly = replayEndBeatmapMs.HasValue && map.HitObjects.Count > 0 && replayEndBeatmapMs.Value < mapLastObjEnd - 1500.0;
+        if (endedEarly)
+        {
+            endBeatmapMs = Math.Max(startBeatmapMs + 1000.0 * clockRate, replayEndBeatmapMs!.Value + 1500.0 * clockRate);
+        }
 
         double totalRealSec = Math.Max(1.0, (endBeatmapMs - startBeatmapMs) / clockRate / 1000.0);
         int totalFrames = (int)Math.Ceiling(totalRealSec * SampleRate);
@@ -290,10 +298,11 @@ public static class AudioMixer
             }
         }
 
-        // Gentle fade-out on last 0.6s if music was still playing near the end
-        if (resultsTailRealSec > 0.1 && musicOffsetFrames + musicFrames >= totalFrames - (int)(0.6 * SampleRate))
+        // Gentle fade-out on last 0.6s if music was still playing near the end (or ended early on fail/quit)
+        if ((resultsTailRealSec > 0.1 || endedEarly) && musicOffsetFrames + musicFrames >= totalFrames - (int)(0.6 * SampleRate))
         {
-            int fadeFrames = Math.Min(totalFrames, (int)(0.6 * SampleRate));
+            double fadeSec = endedEarly ? 0.5 : 0.6;
+            int fadeFrames = Math.Min(totalFrames, (int)(fadeSec * SampleRate));
             int fadeStart = totalFrames - fadeFrames;
             for (int i = 0; i < fadeFrames; i++)
             {
