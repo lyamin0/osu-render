@@ -61,7 +61,9 @@ public sealed class LauncherApp : IDisposable
         VideoCodecType Codec,
         int Quality,
         int MotionBlurSamples,
-        string OutputPath);
+        string OutputPath,
+        double StartOffsetRealSec,
+        double? MaxDurationRealSec);
 
     private sealed class PreparedSession
     {
@@ -80,6 +82,8 @@ public sealed class LauncherApp : IDisposable
         public int Quality { get; init; }
         public int MotionBlurSamples { get; init; }
         public string? OutputPath { get; init; }
+        public double StartOffsetRealSec { get; init; }
+        public double? MaxDurationRealSec { get; init; }
     }
 
     private sealed class ActionProgress<T> : IProgress<T>
@@ -142,6 +146,9 @@ public sealed class LauncherApp : IDisposable
     private string? _pendingCardBgImagePath;
 
     private string _outputFileName = "render.mp4";
+    private bool _trimEnabled;
+    private int _trimStartSec;
+    private int _trimEndSec;
     private int _resPresetIndex = 1; // 1080p
     private string? _userDefaultSkin;
     private bool _hasUserDefaults;
@@ -169,6 +176,7 @@ public sealed class LauncherApp : IDisposable
     private bool _previewCloseRequested;
     private VideoExporter? _exporter;
     private string _lastExportedFile = string.Empty;
+    private bool _recordedExportSuccess;
     private PreparedSession? _pendingPrepared;
 
     public bool IsLibraryReady => _libraryLoaded && !_libraryLoading && !_selectionLoading;
@@ -662,11 +670,20 @@ public sealed class LauncherApp : IDisposable
             {
                 _exporter.StepBatch(25.0);
             }
-            else if (_exporter.IsCompleted && string.IsNullOrEmpty(_exporter.ErrorMessage) && _isRenderingQueue && _activeQueueRun.Count > 0)
+            else if (_exporter.IsCompleted && string.IsNullOrEmpty(_exporter.ErrorMessage))
             {
-                _exporter.Dispose();
-                _exporter = null;
-                StartNextQueueItem();
+                if (!_recordedExportSuccess)
+                {
+                    _recordedExportSuccess = true;
+                    _settings.AddRecentExport(_exporter.OutputPath);
+                    _settings.Save();
+                }
+                if (_isRenderingQueue && _activeQueueRun.Count > 0)
+                {
+                    _exporter.Dispose();
+                    _exporter = null;
+                    StartNextQueueItem();
+                }
             }
         }
 
@@ -1708,9 +1725,16 @@ public sealed class LauncherApp : IDisposable
         UiTheme.BeginAutoCard("##ResFpsCard", -1f, padding: 14f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 5f));
 
+        float padX = ImGui.GetStyle().WindowPadding.X;
+        float spacingX = ImGui.GetStyle().ItemSpacing.X;
+        float maxLabelW = MathF.Max(
+            ImGui.CalcTextSize(L10n.LabelPresets).X,
+            MathF.Max(ImGui.CalcTextSize(L10n.LabelResolution).X, ImGui.CalcTextSize(L10n.LabelFps).X));
+        float chipStartX = MathF.Max(UiTheme.S(120f), padX + maxLabelW + spacingX + UiTheme.S(4f));
+
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelPresets);
-        ImGui.SameLine(UiTheme.S(120f));
+        ImGui.SameLine(chipStartX);
         (string Name, int W, int H, int Fps)[] quickPresets =
         {
             ("1080p 60", 1920, 1080, 60),
@@ -1735,7 +1759,7 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelResolution);
-        ImGui.SameLine(UiTheme.S(120f));
+        ImGui.SameLine(chipStartX);
         for (int i = 0; i <= FixedResPresets.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
@@ -1754,19 +1778,29 @@ public sealed class LauncherApp : IDisposable
         if (_resPresetIndex == FixedResPresets.Length)
         {
             int w = _settings.VideoWidth, h = _settings.VideoHeight;
-            ImGui.SetNextItemWidth(UiTheme.S(124f));
-            if (ImGui.InputInt($"{L10n.LabelWidth}##ResW", ref w)) _settings.VideoWidth = Math.Clamp(w, 320, 7680) & ~1;
+            ImGui.Dummy(new Vector2(MathF.Max(0f, chipStartX - padX - spacingX), 0));
+            ImGui.SameLine(chipStartX);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(UiTheme.TextSecondary, $"{L10n.LabelWidth}:");
+            ImGui.SameLine(0f, UiTheme.S(6f));
+            ImGui.SetNextItemWidth(UiTheme.S(82f));
+            if (ImGui.InputInt("##ResW", ref w, 0, 0)) _settings.VideoWidth = Math.Clamp(w, 320, 7680) & ~1;
             if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
-            ImGui.SameLine();
-            ImGui.SetNextItemWidth(UiTheme.S(124f));
-            if (ImGui.InputInt($"{L10n.LabelHeight}##ResH", ref h)) _settings.VideoHeight = Math.Clamp(h, 240, 4320) & ~1;
+            ImGui.SameLine(0f, UiTheme.S(12f));
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(UiTheme.TextSecondary, "×");
+            ImGui.SameLine(0f, UiTheme.S(12f));
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(UiTheme.TextSecondary, $"{L10n.LabelHeight}:");
+            ImGui.SameLine(0f, UiTheme.S(6f));
+            ImGui.SetNextItemWidth(UiTheme.S(82f));
+            if (ImGui.InputInt("##ResH", ref h, 0, 0)) _settings.VideoHeight = Math.Clamp(h, 240, 4320) & ~1;
             if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
         }
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelFps);
-        float fpsLabelOffset = ImGui.GetStyle().WindowPadding.X + ImGui.CalcTextSize(L10n.LabelFps).X + ImGui.GetStyle().ItemSpacing.X;
-        ImGui.SameLine(MathF.Max(UiTheme.S(120f), fpsLabelOffset));
+        ImGui.SameLine(chipStartX);
         for (int i = 0; i < FpsPresets.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
@@ -1785,7 +1819,7 @@ public sealed class LauncherApp : IDisposable
         // Middle 2-column row: Left = Codec & Motion Blur, Right = Batch Queue
         float colGap = UiTheme.S(12f);
         float leftCardW = MathF.Floor((ImGui.GetContentRegionAvail().X - colGap) * 0.52f);
-        float midCardH = UiTheme.S(204f);
+        float midCardH = UiTheme.S(186f);
 
         UiTheme.BeginCard("##CodecCard", new Vector2(leftCardW, midCardH), padding: 14f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 6f));
@@ -1889,17 +1923,25 @@ public sealed class LauncherApp : IDisposable
 
         ImGui.Spacing();
 
-        // Bottom Card: Output folder & file
-        UiTheme.BeginAutoCard("##OutputCard", -1f, padding: 14f);
+        // Bottom Card: Output folder, file, trim & recent exports
+        UiTheme.BeginAutoCard("##OutputCard", -1f, padding: 12f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 5f));
         string outDir = _settings.OutputFolder;
-        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(195f)));
-        if (ImGui.InputText($"{L10n.LabelOutputFolder}##OutDir", ref outDir, 512))
+        float outLabelW = UiTheme.S(68f);
+        float chooseW = UiTheme.S(94f);
+        float openDirW = UiTheme.S(122f);
+        float outInputW = MathF.Max(UiTheme.S(200f), ImGui.GetContentRegionAvail().X - outLabelW - chooseW - openDirW - UiTheme.S(24f));
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelOutputFolder);
+        ImGui.SameLine(UiTheme.S(14f) + outLabelW);
+        ImGui.SetNextItemWidth(outInputW);
+        if (ImGui.InputText("##OutDir", ref outDir, 512))
             _settings.OutputFolder = outDir;
         if (ImGui.IsItemDeactivatedAfterEdit())
             _settings.Save();
         ImGui.SameLine();
-        if (ImGui.Button($"{L10n.BtnChooseFolder}##ChooseOutDir", new Vector2(UiTheme.S(106f), 0)))
+        if (UiTheme.SecondaryButton($"{L10n.BtnChooseFolder}##ChooseOutDir", new Vector2(chooseW, UiTheme.S(28f))))
         {
             using var dlg = new FolderBrowserDialog { SelectedPath = _settings.OutputFolder };
             if (dlg.ShowDialog() == DialogResult.OK)
@@ -1908,8 +1950,88 @@ public sealed class LauncherApp : IDisposable
                 _settings.Save();
             }
         }
-        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(195f)));
-        ImGui.InputText($"{L10n.LabelOutputFile}##OutFile", ref _outputFileName, 256);
+        ImGui.SameLine();
+        if (UiTheme.SecondaryButton($"{L10n.BtnOpenOutputFolder}##OpenOutDir", new Vector2(openDirW, UiTheme.S(28f))))
+        {
+            try
+            {
+                string targetDir = string.IsNullOrWhiteSpace(_settings.OutputFolder)
+                    ? AppSettings.GetDefaultOutputFolder()
+                    : _settings.OutputFolder;
+                Directory.CreateDirectory(targetDir);
+                Process.Start(new ProcessStartInfo(targetDir) { UseShellExecute = true });
+            }
+            catch (Exception ex) { _errorMessage = ex.Message; }
+        }
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelOutputFile);
+        ImGui.SameLine(UiTheme.S(14f) + outLabelW);
+        float trimBoxW = UiTheme.S(52f);
+        float trimTotalW = UiTheme.S(14f)
+            + ImGui.GetFrameHeight() + UiTheme.S(6f) + ImGui.CalcTextSize(L10n.LabelTrim).X
+            + UiTheme.S(10f) + ImGui.CalcTextSize(L10n.LabelTrimFrom).X + UiTheme.S(4f) + trimBoxW
+            + UiTheme.S(10f) + ImGui.CalcTextSize(L10n.LabelTrimTo).X + UiTheme.S(4f) + trimBoxW
+            + UiTheme.S(8f);
+        float availAfterLabel = ImGui.GetContentRegionAvail().X;
+        float fileInputW = MathF.Max(UiTheme.S(140f), availAfterLabel - trimTotalW);
+        ImGui.SetNextItemWidth(fileInputW);
+        ImGui.InputText("##OutFile", ref _outputFileName, 256);
+
+        ImGui.SameLine(0f, UiTheme.S(14f));
+        ImGui.Checkbox($"{L10n.LabelTrim}##TrimChk", ref _trimEnabled);
+        ImGui.BeginDisabled(!_trimEnabled);
+        ImGui.SameLine(0f, UiTheme.S(10f));
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrimFrom);
+        ImGui.SameLine(0f, UiTheme.S(4f));
+        ImGui.SetNextItemWidth(trimBoxW);
+        if (ImGui.InputInt("##TrimStart", ref _trimStartSec, 0, 0))
+            _trimStartSec = Math.Max(0, _trimStartSec);
+        ImGui.SameLine(0f, UiTheme.S(10f));
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrimTo);
+        ImGui.SameLine(0f, UiTheme.S(4f));
+        ImGui.SetNextItemWidth(trimBoxW);
+        if (ImGui.InputInt("##TrimEnd", ref _trimEndSec, 0, 0))
+            _trimEndSec = Math.Max(0, _trimEndSec);
+        ImGui.EndDisabled();
+
+        if (_settings.RecentExports.Count > 0)
+        {
+            ImGui.Separator();
+            ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelRecentExports);
+            int shown = 0;
+            for (int i = 0; i < _settings.RecentExports.Count && shown < 3; i++)
+            {
+                string path = _settings.RecentExports[i];
+                if (!File.Exists(path)) continue;
+                shown++;
+                ImGui.PushID(i);
+                float btnOpenW = UiTheme.S(68f);
+                float btnDirW = UiTheme.S(68f);
+                float textMaxW = MathF.Max(UiTheme.S(120f), ImGui.GetContentRegionAvail().X - btnOpenW - btnDirW - UiTheme.S(16f));
+                string name = Path.GetFileName(path);
+                if (name.Length > 58) name = name[..55] + "...";
+
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(name);
+                ImGui.SameLine(MathF.Max(UiTheme.S(140f), ImGui.GetWindowWidth() - btnOpenW - btnDirW - UiTheme.S(28f)));
+                if (UiTheme.SecondaryButton($"{L10n.BtnOpenShort}##RecOpen", new Vector2(btnOpenW, UiTheme.S(24f))))
+                {
+                    try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+                    catch (Exception ex) { _errorMessage = ex.Message; }
+                }
+                ImGui.SameLine();
+                if (UiTheme.Button($"{L10n.BtnFolderShort}##RecDir", new Vector2(btnDirW, UiTheme.S(24f))))
+                {
+                    try { Process.Start("explorer.exe", $"/select,\"{path}\""); }
+                    catch (Exception ex) { _errorMessage = ex.Message; }
+                }
+                ImGui.PopID();
+            }
+        }
+
         ImGui.PopStyleVar();
         UiTheme.EndCard();
     }
@@ -2095,7 +2217,7 @@ public sealed class LauncherApp : IDisposable
                 ImGui.TextColored(UiTheme.TextSecondary, L10n.ExportCodecLine(exp.CodecUsed, exp.Width, exp.Height, exp.Fps));
                 ImGui.Spacing();
                 ImGui.ProgressBar((float)exp.Progress, new Vector2(-1, UiTheme.S(26f)),
-                    $"{exp.CurrentFrame} / {exp.TotalFrames}  ({exp.Progress * 100:0.0}%)");
+                    string.Create(CultureInfo.InvariantCulture, $"{exp.CurrentFrame} / {exp.TotalFrames}  ({exp.Progress * 100:0}%)"));
                 ImGui.Spacing();
                 ImGui.TextColored(UiTheme.AccentCyan, L10n.ExportSpeedEta(exp.RenderFps, TimeSpan.FromSeconds(exp.EtaSeconds)));
                 ImGui.Spacing();
@@ -2183,6 +2305,7 @@ public sealed class LauncherApp : IDisposable
 
         string blurSuffix = _settings.MotionBlurSamples > 1 ? $" · {_settings.MotionBlurSamples}x" : string.Empty;
         string label = $"{_selectedReplay.PlayerName} - {_selectedReplayTitle} ({_settings.VideoHeight}p{_settings.Fps}{blurSuffix})";
+        var (trimStartSec, trimMaxDurSec) = GetCurrentTrimRange();
         _renderQueue.Add(new RenderQueueItem(
             _selectedReplay.FilePath,
             _selectedReplayBeatmapPath,
@@ -2194,7 +2317,18 @@ public sealed class LauncherApp : IDisposable
             _settings.Codec,
             _settings.Quality,
             _settings.MotionBlurSamples,
-            uniqueOut));
+            uniqueOut,
+            trimStartSec,
+            trimMaxDurSec));
+    }
+
+    private (double startOffsetSec, double? maxDurationSec) GetCurrentTrimRange()
+    {
+        if (!_trimEnabled) return (0.0, null);
+        int start = Math.Max(0, _trimStartSec);
+        int end = Math.Max(0, _trimEndSec);
+        double? dur = end > start ? (end - start) : null;
+        return (start, dur);
     }
 
     private void StartBatchQueue()
@@ -2269,7 +2403,9 @@ public sealed class LauncherApp : IDisposable
                 Codec = item.Codec,
                 Quality = item.Quality,
                 MotionBlurSamples = item.MotionBlurSamples,
-                OutputPath = item.OutputPath
+                OutputPath = item.OutputPath,
+                StartOffsetRealSec = item.StartOffsetRealSec,
+                MaxDurationRealSec = item.MaxDurationRealSec
             };
         }).ContinueWith(t =>
         {
@@ -2316,6 +2452,7 @@ public sealed class LauncherApp : IDisposable
         string fileName = string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName;
         if (!fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) fileName += ".mp4";
         string outPath = Path.Combine(_settings.OutputFolder, fileName);
+        var (trimStartSec, trimMaxDurSec) = export ? GetCurrentTrimRange() : (0.0, (double?)null);
 
         Task.Run(() =>
         {
@@ -2361,7 +2498,9 @@ public sealed class LauncherApp : IDisposable
                 Codec = codecChoice,
                 Quality = outQ,
                 MotionBlurSamples = outBlur,
-                OutputPath = outPath
+                OutputPath = outPath,
+                StartOffsetRealSec = trimStartSec,
+                MaxDurationRealSec = trimMaxDurSec
             };
         }).ContinueWith(t =>
         {
@@ -2460,9 +2599,12 @@ public sealed class LauncherApp : IDisposable
                     session.Codec,
                     session.Quality > 0 ? session.Quality : _settings.Quality,
                     outPath,
+                    maxDurationRealSec: session.MaxDurationRealSec,
+                    startOffsetRealSec: session.StartOffsetRealSec,
                     preWrittenWavPath: session.TempWavPath,
                     preResolvedCodec: session.ResolvedCodec,
                     motionBlurSamples: session.MotionBlurSamples > 0 ? session.MotionBlurSamples : _settings.MotionBlurSamples);
+                _recordedExportSuccess = false;
                 _window.VSync = false;
                 _mode = AppMode.Exporting;
             }

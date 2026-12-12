@@ -21,6 +21,7 @@ public sealed class PlayfieldScene : IDisposable
     private readonly HudRenderer _hud = new();
 
     private readonly GlShader _flShader;
+    private readonly GlShader _bgBlurShader;
     private readonly uint _flVao;
     private readonly uint _flVbo;
     private bool _disposed;
@@ -55,6 +56,46 @@ public sealed class PlayfieldScene : IDisposable
         }
         """;
 
+    private const string BgBlurFrag = """
+        #version 330 core
+        in vec2 vUv;
+        uniform sampler2D uTex;
+        uniform float uTexAspect;
+        uniform float uScrAspect;
+        uniform float uBrightness;
+        uniform vec2 uBlurRadius;
+        out vec4 FragColor;
+
+        vec3 sampleClamped(vec2 uv) {
+            return texture(uTex, clamp(uv, vec2(0.002), vec2(0.998))).rgb;
+        }
+
+        void main() {
+            float sx = vUv.x;
+            float sy = 1.0 - vUv.y;
+            float scaleX = uScrAspect < uTexAspect ? uScrAspect / uTexAspect : 1.0;
+            float scaleY = uScrAspect > uTexAspect ? uTexAspect / uScrAspect : 1.0;
+            vec2 baseUv = vec2(0.5 + (sx - 0.5) * scaleX, 0.5 + (sy - 0.5) * scaleY);
+
+            vec3 col = sampleClamped(baseUv) * 0.16;
+            col += sampleClamped(baseUv + vec2(-0.45, -0.45) * uBlurRadius) * 0.10;
+            col += sampleClamped(baseUv + vec2( 0.45, -0.45) * uBlurRadius) * 0.10;
+            col += sampleClamped(baseUv + vec2(-0.45,  0.45) * uBlurRadius) * 0.10;
+            col += sampleClamped(baseUv + vec2( 0.45,  0.45) * uBlurRadius) * 0.10;
+
+            col += sampleClamped(baseUv + vec2( 1.00,  0.00) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2(-1.00,  0.00) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2( 0.00,  1.00) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2( 0.00, -1.00) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2( 0.71,  0.71) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2(-0.71,  0.71) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2( 0.71, -0.71) * uBlurRadius) * 0.055;
+            col += sampleClamped(baseUv + vec2(-0.71, -0.71) * uBlurRadius) * 0.055;
+
+            FragColor = vec4(col * uBrightness, 1.0);
+        }
+        """;
+
     private Beatmap? _map;
     private Replay? _replay;
     private BeatmapDifficulty? _diff;
@@ -83,6 +124,7 @@ public sealed class PlayfieldScene : IDisposable
         _textRenderer = new GlTextRenderer(gl);
 
         _flShader = new GlShader(gl, FlVert, FlFrag);
+        _bgBlurShader = new GlShader(gl, FlVert, BgBlurFrag);
         float[] quad =
         {
             -1f, -1f, 0f, 0f,
@@ -191,11 +233,11 @@ public sealed class PlayfieldScene : IDisposable
         // 1. Background with dim, smooth break brightening, and intro/outro fade
         double mapEnd = _map.HitObjects.Count > 0 ? _map.HitObjects[^1].EndTime : 0.0;
         float breakFactor = ComputeBreakFactor(beatmapTimeMs);
-        DrawBackground(beatmapTimeMs, mapEnd, breakFactor, width, height);
+        DrawBackground(beatmapTimeMs, mapEnd, breakFactor, width, height, targetFbo, screenProj);
         _batch.Flush();
 
         // 2. Playfield projection (512x384 osu!pixels -> screen, safely clamped for 9:16 vertical layouts too)
-        float pfScale = MathF.Min((height * 0.80f) / 384f, (width * 0.92f) / 512f);
+        float pfScale = MathF.Min((height * 0.80f) / 384f, (width * (height > width ? 0.96f : 0.92f)) / 512f);
         float pfWidth = 512f * pfScale;
         float pfHeight = 384f * pfScale;
         float pfLeft = (width - pfWidth) * 0.5f;
@@ -251,7 +293,7 @@ public sealed class PlayfieldScene : IDisposable
         return maxFactor;
     }
 
-    private void DrawBackground(double beatmapTimeMs, double mapEnd, float breakFactor, int width, int height)
+    private void DrawBackground(double beatmapTimeMs, double mapEnd, float breakFactor, int width, int height, uint targetFbo, Matrix4x4 screenProj)
     {
         if (_bgTexture == null) return;
 
@@ -274,6 +316,50 @@ public sealed class PlayfieldScene : IDisposable
 
         float texAspect = (float)_bgTexture.Width / _bgTexture.Height;
         float scrAspect = (float)width / height;
+
+        // Portrait 9:16 layout (Shorts/TikTok): draw full-bleed GPU-blurred beatmap background
+        // plus a subtle dark backdrop panel behind the centered 4:3 playfield.
+        if (height > width)
+        {
+            _batch.Flush();
+
+            _gl.BindFramebuffer(FramebufferTarget.Framebuffer, targetFbo);
+            _gl.Viewport(0, 0, (uint)width, (uint)height);
+            _gl.Disable(EnableCap.Blend);
+            _gl.Disable(EnableCap.ScissorTest);
+
+            float ambientBright = _settings.BackgroundDim >= 0.99f ? brightness : MathF.Max(brightness, 0.24f * introMul);
+
+            _bgBlurShader.Use();
+            _gl.ActiveTexture(TextureUnit.Texture0);
+            _gl.BindTexture(TextureTarget.Texture2D, _bgTexture.Handle);
+            _bgBlurShader.SetInt("uTex", 0);
+            _bgBlurShader.SetFloat("uTexAspect", texAspect);
+            _bgBlurShader.SetFloat("uScrAspect", scrAspect);
+            _bgBlurShader.SetFloat("uBrightness", ambientBright);
+            _bgBlurShader.SetVector2("uBlurRadius", new Vector2(0.024f, 0.024f * texAspect));
+
+            _gl.BindVertexArray(_flVao);
+            _gl.DrawArrays(PrimitiveType.Triangles, 0, 6);
+            _gl.BindVertexArray(0);
+
+            _gl.Enable(EnableCap.Blend);
+            _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+            _batch.Begin(screenProj);
+
+            float pfScale = MathF.Min((height * 0.80f) / 384f, (width * 0.96f) / 512f);
+            float pfW = 512f * pfScale;
+            float pfH = 384f * pfScale;
+            float pfTop = (height - pfH) * 0.5f + height * 0.015f;
+            float pad = pfScale * 18f;
+            _batch.Draw(
+                _batch.WhiteTexture,
+                new Vector2(width * 0.5f, pfTop + pfH * 0.5f),
+                new Vector2(pfW + pad * 2f, pfH + pad * 2f),
+                new Vector4(0.02f, 0.02f, 0.03f, 0.62f * introMul));
+            return;
+        }
+
         float drawW, drawH;
         if (scrAspect > texAspect)
         {
@@ -1335,6 +1421,7 @@ public sealed class PlayfieldScene : IDisposable
         if (_disposed) return;
         _disposed = true;
         _bgTexture?.Dispose();
+        _bgBlurShader.Dispose();
         _flShader.Dispose();
         _gl.DeleteBuffer(_flVbo);
         _gl.DeleteVertexArray(_flVao);

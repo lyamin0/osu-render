@@ -39,12 +39,51 @@ public sealed class VideoExporter : IDisposable
         }
         """;
 
+    private const string Nv12Vert = """
+        #version 330 core
+        void main() {
+            vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+            gl_Position = vec4(pos, 0.0, 1.0);
+        }
+        """;
+
+    private const string Nv12Frag = """
+        #version 330 core
+        uniform sampler2D uTex;
+        uniform int uWidth;
+        uniform int uHeight;
+        out float FragColor;
+        void main() {
+            int px = int(gl_FragCoord.x);
+            int py = int(gl_FragCoord.y);
+            if (py < uHeight) {
+                vec2 uv = vec2((float(px) + 0.5) / float(uWidth), 1.0 - (float(py) + 0.5) / float(uHeight));
+                vec3 rgb = texture(uTex, uv).rgb;
+                FragColor = clamp(0.0627451 + 0.1825859 * rgb.r + 0.6142306 * rgb.g + 0.0620071 * rgb.b, 16.0 / 255.0, 235.0 / 255.0);
+            } else {
+                int uvRow = py - uHeight;
+                int pairX = px & ~1;
+                vec2 uv = vec2((float(pairX) + 1.0) / float(uWidth), 1.0 - (float(uvRow) * 2.0 + 1.0) / float(uHeight));
+                vec3 rgb = texture(uTex, uv).rgb;
+                if ((px & 1) == 0) {
+                    FragColor = clamp(0.5019608 - 0.1006437 * rgb.r - 0.3385720 * rgb.g + 0.4392157 * rgb.b, 16.0 / 255.0, 240.0 / 255.0);
+                } else {
+                    FragColor = clamp(0.5019608 + 0.4392157 * rgb.r - 0.3989422 * rgb.g - 0.0402735 * rgb.b, 16.0 / 255.0, 240.0 / 255.0);
+                }
+            }
+        }
+        """;
+
     private readonly GL _gl;
     private readonly PlayfieldScene _scene;
     private GlFramebuffer? _fbo;
     private GlFramebuffer? _accumFbo;
     private GlShader? _accumShader;
-    private uint _accumVao;
+    private GlShader? _nv12Shader;
+    private uint _fullscreenVao;
+    private uint _nv12Fbo;
+    private uint _nv12Tex;
+    private readonly int _nv12Height;
     private readonly int _motionBlurSamples;
     private readonly uint[] _pbos = new uint[PboCount];
     private bool _pbosAllocated;
@@ -186,7 +225,8 @@ public sealed class VideoExporter : IDisposable
         _stepBeatmapMs = (1000.0 / Fps) * audio.ClockRate;
 
         _tempWavPath = preWrittenWavPath ?? Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
-        _byteSize = Width * Height * 4;
+        _nv12Height = Height * 3 / 2;
+        _byteSize = Width * _nv12Height;
         _freeBuffers = Channel.CreateBounded<byte[]>(PipeBufferPoolSize);
         _writeChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(PipeBufferPoolSize)
         {
@@ -202,13 +242,30 @@ public sealed class VideoExporter : IDisposable
             if (preWrittenWavPath == null)
                 audio.WriteWav(_tempWavPath);
 
-            _fbo = new GlFramebuffer(gl, Width, Height, samples: 4, withDepth: false, withFlipTarget: true);
+            _fbo = new GlFramebuffer(gl, Width, Height, samples: 4, withDepth: false, withFlipTarget: false);
+            _fullscreenVao = _gl.GenVertexArray();
             if (_motionBlurSamples > 1)
             {
                 _accumFbo = new GlFramebuffer(gl, Width, Height, samples: 0, withDepth: false, colorFormat: InternalFormat.Rgba16f, withFlipTarget: false);
                 _accumShader = new GlShader(gl, AccumVert, AccumFrag);
-                _accumVao = _gl.GenVertexArray();
             }
+
+            _nv12Shader = new GlShader(gl, Nv12Vert, Nv12Frag);
+            _nv12Fbo = _gl.GenFramebuffer();
+            _gl.BindFramebuffer(FramebufferTarget.Framebuffer, _nv12Fbo);
+            _nv12Tex = _gl.GenTexture();
+            _gl.BindTexture(TextureTarget.Texture2D, _nv12Tex);
+            _gl.TexImage2D(TextureTarget.Texture2D, 0, InternalFormat.R8, (uint)Width, (uint)_nv12Height, 0,
+                PixelFormat.Red, PixelType.UnsignedByte, null);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+            _gl.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, _nv12Tex, 0);
+            GLEnum nv12Status = _gl.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
+            if (nv12Status != GLEnum.FramebufferComplete)
+                throw new InvalidOperationException($"NV12 FBO incomplete: {nv12Status}");
+            _gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
             for (int i = 0; i < PipeBufferPoolSize; i++)
                 _freeBuffers.Writer.TryWrite(new byte[_byteSize]);
 
@@ -221,7 +278,7 @@ public sealed class VideoExporter : IDisposable
             }
             _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
 
-            // Launch FFmpeg expecting GPU-flipped BGRA frames (zero CPU vflip)
+            // Launch FFmpeg expecting GPU-converted BT.709 NV12 frames (zero CPU swscale or vflip)
             var psi = new ProcessStartInfo(FfmpegHelper.FindFfmpeg())
             {
                 RedirectStandardInput = true,
@@ -235,7 +292,7 @@ public sealed class VideoExporter : IDisposable
             psi.ArgumentList.Add("-f");
             psi.ArgumentList.Add("rawvideo");
             psi.ArgumentList.Add("-pixel_format");
-            psi.ArgumentList.Add("bgra");
+            psi.ArgumentList.Add("nv12");
             psi.ArgumentList.Add("-video_size");
             psi.ArgumentList.Add($"{Width}x{Height}");
             psi.ArgumentList.Add("-framerate");
@@ -249,8 +306,6 @@ public sealed class VideoExporter : IDisposable
             }
             psi.ArgumentList.Add("-i");
             psi.ArgumentList.Add(_tempWavPath);
-            psi.ArgumentList.Add("-vf");
-            psi.ArgumentList.Add("scale=out_color_matrix=bt709:out_range=tv");
             psi.ArgumentList.Add("-color_primaries");
             psi.ArgumentList.Add("bt709");
             psi.ArgumentList.Add("-color_trc");
@@ -266,7 +321,7 @@ public sealed class VideoExporter : IDisposable
                 psi.ArgumentList.Add("-c:v");
                 psi.ArgumentList.Add(CodecUsed);
                 psi.ArgumentList.Add("-preset");
-                psi.ArgumentList.Add("p5");
+                psi.ArgumentList.Add("p4");
                 psi.ArgumentList.Add("-rc");
                 psi.ArgumentList.Add("vbr");
                 psi.ArgumentList.Add("-cq");
@@ -328,7 +383,7 @@ public sealed class VideoExporter : IDisposable
             }
 
             psi.ArgumentList.Add("-pix_fmt");
-            psi.ArgumentList.Add("yuv420p");
+            psi.ArgumentList.Add(CodecUsed == "libx264" ? "yuv420p" : "nv12");
             psi.ArgumentList.Add("-c:a");
             psi.ArgumentList.Add("aac");
             psi.ArgumentList.Add("-b:a");
@@ -429,10 +484,12 @@ public sealed class VideoExporter : IDisposable
     private unsafe void StepSingleFrame()
     {
         double beatmapTimeMs = _startBeatmapMs + CurrentFrame * _stepBeatmapMs;
+        uint srcTex;
         if (_motionBlurSamples <= 1)
         {
             _scene.Draw(beatmapTimeMs, _fbo!.Fbo, Width, Height);
-            _fbo.Resolve(flipY: true);
+            _fbo.Resolve(flipY: false);
+            srcTex = _fbo.ColorTexture;
         }
         else
         {
@@ -460,19 +517,38 @@ public sealed class VideoExporter : IDisposable
                 _accumShader.SetInt("uTex", 0);
                 _accumShader.SetFloat("uWeight", weight);
 
-                _gl.BindVertexArray(_accumVao);
+                _gl.BindVertexArray(_fullscreenVao);
                 _gl.DrawArrays(PrimitiveType.Triangles, 0, 3);
                 _gl.BindVertexArray(0);
             }
 
             _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
-            _fbo!.BlitFrom(_accumFbo.Fbo, flipY: true);
+            srcTex = _accumFbo.ColorTexture;
         }
 
+        // Convert RGB color texture -> packed BT.709 NV12 (R8) on GPU before PBO readback
+        _gl.BindFramebuffer(FramebufferTarget.Framebuffer, _nv12Fbo);
+        _gl.Viewport(0, 0, (uint)Width, (uint)_nv12Height);
+        _gl.Disable(EnableCap.Blend);
+        _gl.Disable(EnableCap.ScissorTest);
+        _gl.Disable(EnableCap.DepthTest);
+
+        _nv12Shader!.Use();
+        _gl.ActiveTexture(TextureUnit.Texture0);
+        _gl.BindTexture(TextureTarget.Texture2D, srcTex);
+        _nv12Shader.SetInt("uTex", 0);
+        _nv12Shader.SetInt("uWidth", Width);
+        _nv12Shader.SetInt("uHeight", Height);
+
+        _gl.BindVertexArray(_fullscreenVao);
+        _gl.DrawArrays(PrimitiveType.Triangles, 0, 3);
+        _gl.BindVertexArray(0);
+
         int pboIdx = CurrentFrame % PboCount;
-        _gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _fbo.ReadbackFbo);
+        _gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _nv12Fbo);
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[pboIdx]);
-        _gl.ReadPixels(0, 0, (uint)Width, (uint)Height, PixelFormat.Bgra, PixelType.UnsignedByte, null);
+        _gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
+        _gl.ReadPixels(0, 0, (uint)Width, (uint)_nv12Height, PixelFormat.Red, PixelType.UnsignedByte, null);
 
         if (CurrentFrame >= PboCount - 1)
         {
@@ -597,11 +673,22 @@ public sealed class VideoExporter : IDisposable
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
         if (_pbosAllocated)
             _gl.DeleteBuffers(_pbos);
-        if (_accumVao != 0)
+        if (_fullscreenVao != 0)
         {
-            _gl.DeleteVertexArray(_accumVao);
-            _accumVao = 0;
+            _gl.DeleteVertexArray(_fullscreenVao);
+            _fullscreenVao = 0;
         }
+        if (_nv12Fbo != 0)
+        {
+            _gl.DeleteFramebuffer(_nv12Fbo);
+            _nv12Fbo = 0;
+        }
+        if (_nv12Tex != 0)
+        {
+            _gl.DeleteTexture(_nv12Tex);
+            _nv12Tex = 0;
+        }
+        _nv12Shader?.Dispose();
         _accumShader?.Dispose();
         _accumFbo?.Dispose();
         _fbo?.Dispose();

@@ -104,6 +104,7 @@ public sealed class AppSettings
     public bool ShowHitCounters { get; set; } = true;
     public int MotionBlurSamples { get; set; } = 1;
     public bool ScanAutosavedReplays { get; set; } = false;
+    public List<string> RecentExports { get; set; } = new();
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -151,6 +152,22 @@ public sealed class AppSettings
         CursorTrailLength = float.IsFinite(CursorTrailLength) ? Math.Clamp(CursorTrailLength, 0f, 5.0f) : 1.0f;
         SliderBodyOpacity = float.IsFinite(SliderBodyOpacity) ? Math.Clamp(SliderBodyOpacity, 0.05f, 1.0f) : DefaultSliderBodyOpacity;
         MotionBlurSamples = MotionBlurSamples is 1 or 2 or 4 or 8 ? MotionBlurSamples : 1;
+        RecentExports ??= new List<string>();
+        RecentExports = RecentExports
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(5)
+            .ToList();
+    }
+
+    public void AddRecentExport(string path, int maxItems = 5)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        RecentExports ??= new List<string>();
+        RecentExports.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+        RecentExports.Insert(0, path);
+        if (RecentExports.Count > maxItems)
+            RecentExports.RemoveRange(maxItems, RecentExports.Count - maxItems);
     }
 
     public void CopyFrom(AppSettings source)
@@ -197,6 +214,7 @@ public sealed class AppSettings
         ShowHitCounters = source.ShowHitCounters;
         MotionBlurSamples = source.MotionBlurSamples;
         ScanAutosavedReplays = source.ScanAutosavedReplays;
+        RecentExports = new List<string>(source.RecentExports ?? Enumerable.Empty<string>());
         ValidateAndNormalize();
     }
 

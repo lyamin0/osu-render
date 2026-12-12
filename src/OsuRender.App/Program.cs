@@ -40,7 +40,7 @@ public static class Program
         get
         {
             var v = typeof(Program).Assembly.GetName().Version;
-            if (v == null) return "1.3.5";
+            if (v == null) return "1.4.0";
             return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
     }
@@ -547,7 +547,8 @@ public static class Program
                 }
                 else
                 {
-                    Console.WriteLine($"Rendered {exporter.TotalFrames} frames using {exporter.CodecUsed} at {exporter.RenderFps:0.1} fps in {exporter.ElapsedSeconds:0.1}s -> {exporter.OutputPath}");
+                    Console.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"Rendered {exporter.TotalFrames} frames using {exporter.CodecUsed} at {exporter.RenderFps:0} fps in {exporter.ElapsedSeconds:0}s -> {exporter.OutputPath}"));
                 }
             }
             catch (Exception ex)

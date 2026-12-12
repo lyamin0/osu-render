@@ -59,11 +59,11 @@ public static class L10n
     public static string BtnUpdateNow => Pick("Update now", "Обновить");
     public static string BtnWhatsNew => Pick("What's new", "Что нового");
     public static string UpdateDownloadingProgress(string tag, double pct, double dlMb, double totalMb) => Pick(
-        $"Downloading {FormatTag(tag)}... {pct:0}% ({dlMb:0.1} / {totalMb:0.1} MB)",
-        $"Загрузка {FormatTag(tag)}... {pct:0}% ({dlMb:0.1} / {totalMb:0.1} МБ)");
+        string.Create(CultureInfo.InvariantCulture, $"Downloading {FormatTag(tag)}... {pct:0}% ({dlMb:0} / {totalMb:0} MB)"),
+        string.Create(CultureInfo.InvariantCulture, $"Загрузка {FormatTag(tag)}... {pct:0}% ({dlMb:0} / {totalMb:0} МБ)"));
     public static string UpdateDownloadingIndeterminate(string tag, double dlMb) => Pick(
-        $"Downloading {FormatTag(tag)}... ({dlMb:0.1} MB)",
-        $"Загрузка {FormatTag(tag)}... ({dlMb:0.1} МБ)");
+        string.Create(CultureInfo.InvariantCulture, $"Downloading {FormatTag(tag)}... ({dlMb:0} MB)"),
+        string.Create(CultureInfo.InvariantCulture, $"Загрузка {FormatTag(tag)}... ({dlMb:0} МБ)"));
     public static string UpdateUpToDate(string ver) => Pick(
         $"You're on the latest version (v{ver}).",
         $"У вас установлена последняя версия (v{ver}).");
@@ -193,7 +193,14 @@ public static class L10n
     public static string SliderQuality => Pick("Quality (CQ/CRF)", "Качество (CQ/CRF)");
     public static string LabelOutputFolder => Pick("Folder", "Папка");
     public static string BtnChooseFolder => Pick("Choose...", "Выбрать...");
+    public static string BtnOpenOutputFolder => Pick("Open folder", "Открыть папку");
     public static string LabelOutputFile => Pick("File", "Файл");
+    public static string LabelTrim => Pick("Trim (sec)", "Обрезка (сек)");
+    public static string LabelTrimFrom => Pick("Start", "От");
+    public static string LabelTrimTo => Pick("End (0 = full)", "До (0 = конец)");
+    public static string LabelRecentExports => Pick("Recent renders", "Недавние рендеры");
+    public static string BtnOpenShort => Pick("Open", "Открыть");
+    public static string BtnFolderShort => Pick("Folder", "Папка");
     public static string LabelPresets => Pick("Quick Presets", "Быстрые пресеты");
     public static string LabelMotionBlur => Pick("Motion Blur", "Размытие в движении");
     public static string MotionBlurOff => Pick("Off (1x)", "Выкл (1x)");
@@ -256,14 +263,14 @@ public static class L10n
         $"Codec: {codec}  ·  {w}×{h} @ {fps} FPS",
         $"Кодек: {codec}  ·  {w}×{h} @ {fps} FPS");
     public static string ExportSpeedEta(double fps, TimeSpan eta) => Pick(
-        $"Speed: {fps:0.0} fps   ·   ETA: {eta:mm\\:ss}",
-        $"Скорость: {fps:0.0} fps   ·   Осталось: {eta:mm\\:ss}");
+        string.Create(CultureInfo.InvariantCulture, $"Speed: {fps:0} fps   ·   ETA: {eta:mm\\:ss}"),
+        string.Create(CultureInfo.InvariantCulture, $"Скорость: {fps:0} fps   ·   Осталось: {eta:mm\\:ss}"));
     public static string ExportError(string err) => Pick($"Error: {err}", $"Ошибка: {err}");
     public static string BtnCancel => Pick("Cancel", "Отмена");
     public static string BtnClose => Pick("Close", "Закрыть");
     public static string ExportDone(double sec, double fps) => Pick(
-        $"Done in {sec:0.1}s! ({fps:0.1} fps)",
-        $"Готово за {sec:0.1} с! ({fps:0.1} fps)");
+        string.Create(CultureInfo.InvariantCulture, $"Done in {sec:0}s! ({fps:0} fps)"),
+        string.Create(CultureInfo.InvariantCulture, $"Готово за {sec:0} с! ({fps:0} fps)"));
     public static string BtnOpenVideo => Pick("Open video", "Открыть видео");
     public static string BtnOpenFolder => Pick("Open folder", "Открыть папку");
 }
