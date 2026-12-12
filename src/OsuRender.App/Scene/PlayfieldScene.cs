@@ -424,20 +424,16 @@ public sealed class PlayfieldScene : IDisposable
             if (timeMs >= j.Time)
             {
                 double post = timeMs - j.Time;
-                if (j.Result == HitResult.Miss)
-                {
-                    if (post > 160.0) return;
-                    alpha *= (float)(1.0 - post / 160.0);
-                    numAlpha = alpha;
-                }
-                else
-                {
-                    if (post > 200.0) return;
-                    float t = (float)(post / 200.0);
-                    alpha *= 1f - t;
-                    numAlpha = 0f;
-                    scale = 1f + 0.40f * t;
-                }
+                    if (j.Result == HitResult.Miss)
+                    {
+                        if (post > 160.0) return;
+                        alpha *= (float)(1.0 - post / 160.0);
+                        numAlpha = alpha;
+                    }
+                    else
+                    {
+                        return;
+                    }
             }
         }
         else if (timeMs > circle.Time + _diff.HitWindow50)
@@ -645,16 +641,14 @@ public sealed class PlayfieldScene : IDisposable
             }
         }
 
-        // Slider head circle (disappears cleanly with pop on click/start)
+        // Slider head circle (disappears cleanly on hit without post-hit flash ring)
         double headHitTime = _sliderHeadHitTimes.TryGetValue(slider, out double recordedHeadTime)
             ? recordedHeadTime
             : slider.Time;
 
-        if (timeMs <= headHitTime + 180.0)
+        if (timeMs <= headHitTime)
         {
             float headAlpha = alpha;
-            float headScale = 1f;
-            float headNumAlpha = 1f;
 
             if (hidden && timeMs >= slider.Time - preempt * 0.6)
             {
@@ -662,18 +656,11 @@ public sealed class PlayfieldScene : IDisposable
                 double fadeEnd = slider.Time - preempt * 0.3;
                 headAlpha *= 1f - (float)Math.Clamp((timeMs - fadeStart) / Math.Max(1.0, fadeEnd - fadeStart), 0.0, 1.0);
             }
-            if (timeMs > headHitTime)
-            {
-                float t = (float)Math.Clamp((timeMs - headHitTime) / 160.0, 0.0, 1.0);
-                headAlpha *= 1f - t;
-                headScale = 1f + 0.35f * t;
-                headNumAlpha = 0f;
-            }
             if (headAlpha > 0.005f)
             {
                 Vector2 headPos = slider.StackedPosition(_diff!.StackOffset);
                 headPos.X += GetShakeOffset(slider, timeMs);
-                DrawCircleSprites(headPos, diameter * headScale, comboCol, headAlpha, slider.ComboNumber, isSliderHead: true, numberAlpha: headAlpha * headNumAlpha);
+                DrawCircleSprites(headPos, diameter, comboCol, headAlpha, slider.ComboNumber, isSliderHead: true, numberAlpha: headAlpha);
             }
         }
 
@@ -920,34 +907,18 @@ public sealed class PlayfieldScene : IDisposable
 
     private void DrawJudgements(double timeMs)
     {
-        const double maxDisplayDuration = 1000.0; // lighting fades up to 1000ms; judgement sprites fade up to 550ms
         const double spriteDuration = 550.0;
         var skin = _skin!;
         var events = _sim!.Events;
         if (events.Count == 0) return;
 
-        var comboColours = skin.Data.Config.ComboColours.Count > 0 ? skin.Data.Config.ComboColours : _map!.ComboColours;
-        var lightingTex = skin.Get("lighting");
-        bool hasLighting = lightingTex != null && (lightingTex.Width > 2 || lightingTex.Height > 2);
-
-        int startIdx = LowerBoundEventTime(events, timeMs - maxDisplayDuration);
+        int startIdx = LowerBoundEventTime(events, timeMs - spriteDuration);
         for (int i = startIdx; i < events.Count; i++)
         {
             var ev = events[i];
             if (ev.Time > timeMs) break;
             if (ev.Kind != JudgementKind.HitObject) continue;
             double age = timeMs - ev.Time;
-            if (age > maxDisplayDuration) continue;
-
-            if (hasLighting && ev.Result != HitResult.Miss && ev.HitObject is not Spinner)
-            {
-                float lt = (float)(age / 1000.0);
-                float lightScale = 0.625f * (1.2f + 0.4f * lt);
-                float lightAlpha = (1f - lt) * 0.45f;
-                var lCol = comboColours[ev.HitObject.ComboColourIndex % comboColours.Count].ToVector4(lightAlpha);
-                _batch.Draw(lightingTex!, ev.Position, new Vector2(lightingTex!.LogicalWidth * lightScale, lightingTex.LogicalHeight * lightScale), lCol, additive: true);
-            }
-
             if (age > spriteDuration) continue;
 
             string key = ev.Result switch
