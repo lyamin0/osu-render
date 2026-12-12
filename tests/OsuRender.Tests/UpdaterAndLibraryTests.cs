@@ -84,7 +84,7 @@ public class UpdaterAndLibraryTests
     }
 
     [Fact]
-    public void ParseLatestReleaseJson_RejectsUntrustedMissingChecksumDraftAndPrerelease()
+    public void ParseLatestReleaseJson_AllowsMissingChecksums_ButRejectsUntrustedHostAndPrerelease()
     {
         const string missingChecksum = """
             {
@@ -99,7 +99,11 @@ public class UpdaterAndLibraryTests
               ]
             }
             """;
-        Assert.Null(AppUpdater.ParseLatestReleaseJson(missingChecksum, "1.1.0"));
+        var noChecksumInfo = AppUpdater.ParseLatestReleaseJson(missingChecksum, "1.1.0");
+        Assert.NotNull(noChecksumInfo);
+        Assert.Equal("v1.2.0", noChecksumInfo!.VersionTag);
+        Assert.Equal(string.Empty, noChecksumInfo.ChecksumDownloadUrl);
+        Assert.Equal(52428800L, noChecksumInfo.AssetSizeBytes);
 
         const string untrustedHost = """
             {

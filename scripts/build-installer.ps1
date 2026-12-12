@@ -48,3 +48,9 @@ if (-not (Test-Path $setupExe)) {
 
 $sizeMb = [Math]::Round((Get-Item $setupExe).Length / 1MB, 1)
 Write-Host "Installer ready: $setupExe ($sizeMb MB)"
+
+# Publish a SHA-256 checksum next to the installer so the in-app updater can verify downloads.
+$checksumsPath = Join-Path (Split-Path -Parent $setupExe) "checksums.txt"
+$hash = (Get-FileHash -Path $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path $checksumsPath -Value "$hash  OsuRender-Setup.exe" -Encoding ASCII
+Write-Host "Checksums written: $checksumsPath"

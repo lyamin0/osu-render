@@ -254,10 +254,13 @@ public static class AppUpdater
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(installerUrl) || string.IsNullOrWhiteSpace(checksumUrl))
+            if (string.IsNullOrWhiteSpace(installerUrl))
                 return null;
 
-            return new UpdateInfo(tagName, latestVersion, htmlUrl, releaseNotes, installerUrl, installerSize, checksumUrl);
+            // checksums.txt is optional: older releases (and releases published before the
+            // checksum step was added) only ship the installer. Such updates are still offered;
+            // DownloadInstallerAsync falls back to size + PE-header validation in that case.
+            return new UpdateInfo(tagName, latestVersion, htmlUrl, releaseNotes, installerUrl, installerSize, checksumUrl ?? string.Empty);
         }
         catch
         {
@@ -295,18 +298,23 @@ public static class AppUpdater
         ArgumentNullException.ThrowIfNull(info);
         if (!IsAllowedGitHubUrl(info.AssetDownloadUrl))
             throw new ArgumentException("AssetDownloadUrl must be a valid HTTPS GitHub URL.", nameof(info));
-        if (!IsAllowedGitHubUrl(info.ChecksumDownloadUrl))
+        bool hasChecksum = !string.IsNullOrWhiteSpace(info.ChecksumDownloadUrl);
+        if (hasChecksum && !IsAllowedGitHubUrl(info.ChecksumDownloadUrl))
             throw new ArgumentException("ChecksumDownloadUrl must be a valid HTTPS GitHub URL.", nameof(info));
 
-        // 1. Fetch and parse expected SHA-256 from checksums.txt first
-        using var csReq = new HttpRequestMessage(HttpMethod.Get, info.ChecksumDownloadUrl);
-        csReq.Headers.TryAddWithoutValidation("User-Agent", "OsuRender");
-        using var csResp = await CheckHttpClient.SendAsync(csReq, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
-        csResp.EnsureSuccessStatusCode();
-        string checksumsText = await csResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        string? expectedSha256 = ParseSha256FromChecksums(checksumsText, InstallerAssetName);
-        if (string.IsNullOrEmpty(expectedSha256))
-            throw new InvalidDataException($"Release {ChecksumsAssetName} does not contain a valid SHA-256 for {InstallerAssetName}.");
+        // 1. Fetch and parse expected SHA-256 from checksums.txt first (when the release ships one)
+        string? expectedSha256 = null;
+        if (hasChecksum)
+        {
+            using var csReq = new HttpRequestMessage(HttpMethod.Get, info.ChecksumDownloadUrl);
+            csReq.Headers.TryAddWithoutValidation("User-Agent", "OsuRender");
+            using var csResp = await CheckHttpClient.SendAsync(csReq, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+            csResp.EnsureSuccessStatusCode();
+            string checksumsText = await csResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            expectedSha256 = ParseSha256FromChecksums(checksumsText, InstallerAssetName);
+            if (string.IsNullOrEmpty(expectedSha256))
+                throw new InvalidDataException($"Release {ChecksumsAssetName} does not contain a valid SHA-256 for {InstallerAssetName}.");
+        }
 
         // 2. Store downloaded installer inside a private per-attempt directory under %LOCALAPPDATA%\OsuRender\Updates\<guid>
         string sanitizedTag = SanitizeTagForFileName(info.VersionTag);
@@ -348,16 +356,25 @@ public static class AppUpdater
             if (downloaded <= 0 || (total > 0 && downloaded != total))
                 throw new InvalidDataException($"Incomplete installer download ({downloaded}/{total} bytes).");
 
-            // 3. Verify SHA-256 before moving to final executable path
-            string actualSha256;
-            await using (var verifyFs = File.OpenRead(partPath))
+            // 3. Verify the installer before moving it to the final executable path.
+            //    When the release ships checksums.txt the SHA-256 must match exactly;
+            //    otherwise fall back to a PE-header sanity check (the size was already validated above).
+            if (expectedSha256 != null)
             {
-                byte[] hashBytes = await SHA256.HashDataAsync(verifyFs, ct).ConfigureAwait(false);
-                actualSha256 = Convert.ToHexString(hashBytes).ToLowerInvariant();
-            }
+                string actualSha256;
+                await using (var verifyFs = File.OpenRead(partPath))
+                {
+                    byte[] hashBytes = await SHA256.HashDataAsync(verifyFs, ct).ConfigureAwait(false);
+                    actualSha256 = Convert.ToHexString(hashBytes).ToLowerInvariant();
+                }
 
-            if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"Installer SHA-256 verification failed (expected {expectedSha256}, got {actualSha256}).");
+                if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Installer SHA-256 verification failed (expected {expectedSha256}, got {actualSha256}).");
+            }
+            else if (!await HasPortableExecutableHeaderAsync(partPath, ct).ConfigureAwait(false))
+            {
+                throw new InvalidDataException("Downloaded update is not a valid Windows executable.");
+            }
 
             File.Move(partPath, finalPath, overwrite: true);
             return finalPath;
@@ -372,6 +389,21 @@ public static class AppUpdater
             }
             catch { }
             throw;
+        }
+    }
+
+    private static async Task<bool> HasPortableExecutableHeaderAsync(string path, CancellationToken ct)
+    {
+        try
+        {
+            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+            var header = new byte[2];
+            int read = await fs.ReadAsync(header.AsMemory(0, 2), ct).ConfigureAwait(false);
+            return read == 2 && header[0] == (byte)'M' && header[1] == (byte)'Z';
+        }
+        catch
+        {
+            return false;
         }
     }
 

@@ -1,0 +1,55 @@
+[centre][size=150][b]OsuRender v1.3.3[/b][/size]
+[b]Standalone Windows osu!standard Replay Renderer & Real-Time Previewer[/b]
+
+Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio, and FFmpeg (NVENC / AMF / QSV / libx264).
+100% offline local rendering — no browser wrappers, no cloud queues, no API keys required.
+
+[url=https://github.com/lyamin0/osu-render/releases/latest/download/OsuRender-Setup.exe][size=120][b]Download OsuRender-Setup.exe (Windows x64 · ~81 MB)[/b][/size][/url]
+[url=https://github.com/lyamin0/osu-render][b]GitHub Repository (MIT License)[/b][/url] · [url=https://github.com/lyamin0/osu-render/releases/latest][b]Release Notes (v1.3.3)[/b][/url][/centre]
+
+---
+
+[size=120][b]Screenshots[/b][/size]
+
+[img]https://raw.githubusercontent.com/lyamin0/osu-render/main/docs/assets/launcher.png[/img]
+[img]https://raw.githubusercontent.com/lyamin0/osu-render/main/docs/assets/render-1.png[/img]
+[img]https://raw.githubusercontent.com/lyamin0/osu-render/main/docs/assets/render-2.png[/img]
+
+---
+
+[size=120][b]What's New in v1.3.3[/b][/size]
+[list]
+[*][b]Auto-Updater Fixed:[/b] The in-app updater now reliably detects new GitHub releases even when a release ships the installer without a separate checksum file. Downloads are still verified with [b]SHA-256[/b] whenever [c]checksums.txt[/c] is published, and fall back to size + executable validation otherwise. Anyone running [b]v1.3.0 or newer[/b] will now receive the update notification for this release.
+[*][b]Authentic osu! Slider Rendering (v1.3.2):[/b] Sliders now use the true osu!stable/lazer radius and border ratio, a soft outer drop shadow, a subtly beveled border, 64-segment rounded caps, and smoother screen-space AA — with configurable body opacity preserved.
+[*][b]Snaking-In & Snaking-Out Fixed (v1.3.2):[/b] Snaking sliders now start from the first pixel instead of popping in, and snaking-out correctly collapses along the final span for both repeat directions, hiding the end circle once the tail is fully retracted.
+[*][b]Cleaner Hit Feedback (v1.3.1):[/b] Removed the artificial note hit flashes and post-hit burst rings, so hit objects look exactly like osu!stable instead of glowing after every click.
+[*][b]Everything from v1.3.0:[/b] ~30×+ realtime GPU export pipeline, NVIDIA NVENC / AMD AMF / Intel QSV codecs, float16 Motion Blur, Quick Presets, Batch Queue, headless CLI, danser-style Live PP & hit counters, Strain Graph, Results Screen (UR / cv.UR), Hit Error Meter and Key Overlay.
+[/list]
+
+---
+
+[size=120][b]Core Features[/b][/size]
+[list]
+[*][b]Single-File Installer + 1-Click Auto-Updater:[/b] Bundles the .NET 8 Runtime and FFmpeg inside an ~81 MB setup (no admin rights required) with optional GitHub Releases update checks, SHA-256 verified downloads, and one-click silent updating.
+[*][b]Real-Time WASAPI Preview:[/b] Preview any replay with synchronized music & hitsounds before rendering, pause/resume, seek ±5s with arrows, or drag the bottom bar to scrub.
+[*][b]Smart osu! Library Detection:[/b] Auto-detects osu!stable via Registry and drives (ignoring osu!lazer), reads [c]osu!.db[/c] + custom [c]BeatmapDirectory[/c], matches beatmaps by MD5, shows Mod-adjusted Star Ratings in the browser, and supports [b]Drag & Drop[/b] for [c].osr[/c], [c].osz[/c], and [c].osu[/c].
+[*][b]Accurate Simulation & PP:[/b] Matches [c]rosu-pp-py[/c] ([c]lazer=False[/c]) within [b]<= 0.02% max SR error[/b] and [b]<= 0.05% max PP error[/b] across tested maps and mods ([c]NM, HR, HD, EZ, DT, NC, HT, FL, NF, SO, V2[/c]).
+[*][b]High-DPI UI & Saved Defaults:[/b] Per-Monitor v2 DPI scaling for 1080p/2K/4K, live [c]EN | RU[/c] toggle, and persistent user default profiles in [c]%LOCALAPPDATA%\OsuRender\[/c].
+[*][b]Quick Presets, Batch Queue & Headless CLI:[/b] One-click presets ([c]1080p 60[/c], [c]1080p 120[/c], [c]1440p 60[/c], [c]Shorts 9:16[/c]), a sequential [b]Batch Render Queue[/b], and CLI rendering ([c]OsuRender.exe --render --osr ... --osu ... --out ...[/c]) with [c]--width[/c], [c]--height[/c], [c]--fps[/c], [c]--codec[/c], [c]--quality[/c], [c]--motion-blur[/c], [c]--snaking[/c] and [c]--snaking-out[/c].
+[*][b]Multi-Vendor Hardware Codecs & Motion Blur:[/b] [b]NVIDIA NVENC[/b], [b]AMD AMF[/b], and [b]Intel QSV[/b] (H.264 & HEVC) with automatic fallback to CPU [b]libx264[/b], plus optional float16 sub-frame blending ([b]Off / 2x / 4x / 8x[/b]).
+[/list]
+
+---
+
+[box=How to Use / Requirements]
+[b]Quick Start:[/b]
+1. Download and run [url=https://github.com/lyamin0/osu-render/releases/latest/download/OsuRender-Setup.exe]OsuRender-Setup.exe[/url].
+2. Launch [b]OsuRender[/b] — it will automatically find your osu! folder, skins, beatmaps, and replays (or drag & drop any [c].osr[/c] / [c].osz[/c] / [c].osu[/c] file).
+3. Pick a skin, preset, or queue multiple replays, then hit [b]Preview[/b] or [b]Render to MP4[/b].
+
+[b]Requirements:[/b] Windows 10/11 (x64) + OpenGL 3.3+ GPU (NVIDIA / AMD / Intel hardware encoding optional; falls back to CPU x264 automatically).
+[b]Scope:[/b] Currently supports [b]osu!standard[/b] only (no storyboards/video backgrounds yet).
+
+Source code (MIT License): [url=https://github.com/lyamin0/osu-render]github.com/lyamin0/osu-render[/url]
+Feedback, bug reports, and feature ideas are very welcome!
+[/box]
