@@ -172,6 +172,8 @@ public sealed class LauncherApp : IDisposable
     private PreparedSession? _pendingPrepared;
 
     public bool IsLibraryReady => _libraryLoaded && !_libraryLoading && !_selectionLoading;
+    public bool IsPreviewOpen => _previewWindow != null && !_previewCloseRequested;
+    public bool IsExporting => _mode == AppMode.Exporting && _exporter != null;
 
     private static readonly (string Label, int W, int H)[] FixedResPresets =
     {
@@ -621,22 +623,31 @@ public sealed class LauncherApp : IDisposable
             return;
         if (button != MouseButton.Left) return;
 
+        nint prevImGui = ImGui.GetCurrentContext();
         _previewImgui?.MakeCurrent();
-        if (ImGui.GetIO().WantCaptureMouse) return;
-
-        int w = Math.Max(1, _previewWindow.Size.X);
-        int h = Math.Max(1, _previewWindow.Size.Y);
-        if (mouse.Position.Y >= h - UiTheme.S(28f))
+        try
         {
-            _isScrubbingPreview = true;
-            _wasPlayingBeforeScrub = _previewPlayer.IsPlaying;
-            if (_wasPlayingBeforeScrub)
-                _previewPlayer.Pause();
+            if (ImGui.GetIO().WantCaptureMouse) return;
 
-            double frac = Math.Clamp(mouse.Position.X / w, 0.0, 1.0);
-            double targetMs = _activeSession.Audio.StartBeatmapMs +
-                              frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
-            _previewPlayer.SeekBeatmapMs(targetMs);
+            int w = Math.Max(1, _previewWindow.Size.X);
+            int h = Math.Max(1, _previewWindow.Size.Y);
+            if (mouse.Position.Y >= h - UiTheme.S(28f))
+            {
+                _isScrubbingPreview = true;
+                _wasPlayingBeforeScrub = _previewPlayer.IsPlaying;
+                if (_wasPlayingBeforeScrub)
+                    _previewPlayer.Pause();
+
+                double frac = Math.Clamp(mouse.Position.X / w, 0.0, 1.0);
+                double targetMs = _activeSession.Audio.StartBeatmapMs +
+                                  frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
+                _previewPlayer.SeekBeatmapMs(targetMs);
+            }
+        }
+        finally
+        {
+            if (prevImGui != 0)
+                ImGui.SetCurrentContext(prevImGui);
         }
     }
 
@@ -730,7 +741,19 @@ public sealed class LauncherApp : IDisposable
         preview.Load += OnPreviewWindowLoad;
         preview.Render += OnPreviewWindowRender;
         preview.Closing += OnPreviewWindowClosing;
-        preview.FramebufferResize += size => _previewGl?.Viewport(0, 0, (uint)size.X, (uint)size.Y);
+        preview.FramebufferResize += size =>
+        {
+            if (size.X <= 0 || size.Y <= 0 || _previewGl == null) return;
+            try
+            {
+                preview.GLContext?.MakeCurrent();
+                _previewGl.Viewport(0, 0, (uint)size.X, (uint)size.Y);
+            }
+            finally
+            {
+                _window.GLContext?.MakeCurrent();
+            }
+        };
 
         _previewWindow = preview;
         _previewCloseRequested = false;
@@ -800,6 +823,11 @@ public sealed class LauncherApp : IDisposable
         var scene = _previewScene;
         var imgui = _previewImgui;
         if (window == null || scene == null || imgui == null) return;
+        if (window.FramebufferSize.X <= 0 || window.FramebufferSize.Y <= 0)
+        {
+            _window.GLContext?.MakeCurrent();
+            return;
+        }
 
         if (_isScrubbingPreview && _activeSession != null && _previewPlayer != null &&
             _previewInput != null && _previewInput.Mice.Count > 0)
@@ -2401,22 +2429,23 @@ public sealed class LauncherApp : IDisposable
 
         ClosePreviewWindow();
 
-        _activeSkinRes?.Dispose();
-        _activeSkinRes = new SkinResources(_gl, session.SkinData);
         _activeSession = session;
-
-        _scene.LoadSession(
-            session.Map,
-            session.Replay,
-            session.Difficulty,
-            session.Simulation,
-            _activeSkinRes,
-            _settings,
-            session.Audio.StartBeatmapMs,
-            session.Audio.EndBeatmapMs);
 
         if (_pendingActionIsExport)
         {
+            _activeSkinRes?.Dispose();
+            _activeSkinRes = new SkinResources(_gl, session.SkinData);
+
+            _scene.LoadSession(
+                session.Map,
+                session.Replay,
+                session.Difficulty,
+                session.Simulation,
+                _activeSkinRes,
+                _settings,
+                session.Audio.StartBeatmapMs,
+                session.Audio.EndBeatmapMs);
+
             string outPath = !string.IsNullOrEmpty(session.OutputPath)
                 ? session.OutputPath
                 : Path.Combine(_settings.OutputFolder, string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName);

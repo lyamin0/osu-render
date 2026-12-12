@@ -40,7 +40,7 @@ public static class Program
         get
         {
             var v = typeof(Program).Assembly.GetName().Version;
-            if (v == null) return "1.3.3";
+            if (v == null) return "1.3.4";
             return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
     }
@@ -284,8 +284,20 @@ public static class Program
                 window.DoEvents();
                 app?.ProcessPreviewWindow();
 
-                if (!window.IsClosing)
-                    window.DoUpdate();
+                if (window.IsClosing)
+                    break;
+
+                bool idleMinimized = window.WindowState == WindowState.Minimized
+                    && !(app?.IsPreviewOpen ?? false)
+                    && !(app?.IsExporting ?? false);
+
+                if (idleMinimized)
+                {
+                    Thread.Sleep(16);
+                    continue;
+                }
+
+                window.DoUpdate();
                 if (!window.IsClosing)
                     window.DoRender();
 
