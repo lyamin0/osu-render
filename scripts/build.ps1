@@ -16,21 +16,25 @@ if (Test-Path $outDir) {
     Remove-Item $outDir -Recurse -Force
 }
 
-Write-Host "Publishing OsuRender ($Configuration, win-x64 self-contained)..."
+$ffmpegSrc = Join-Path $repoRoot "tools\ffmpeg\ffmpeg.exe"
+if (-not (Test-Path $ffmpegSrc)) {
+    throw "Required FFmpeg binary not found at $ffmpegSrc. Run scripts\download-ffmpeg.ps1 first."
+}
+
+Write-Host "Publishing OsuRender ($Configuration, win-x64 self-contained, ReadyToRun)..."
 & $dotnet publish (Join-Path $repoRoot "src\OsuRender.App\OsuRender.App.csproj") `
     -c $Configuration `
     -r win-x64 `
     --self-contained true `
+    -p:PublishReadyToRun=true `
+    -p:DebugType=none `
     -o $outDir
 
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
 }
 
-$ffmpegSrc = Join-Path $repoRoot "tools\ffmpeg\ffmpeg.exe"
-$ffprobeSrc = Join-Path $repoRoot "tools\ffmpeg\ffprobe.exe"
-if (Test-Path $ffmpegSrc) { Copy-Item $ffmpegSrc (Join-Path $outDir "ffmpeg.exe") -Force }
-if (Test-Path $ffprobeSrc) { Copy-Item $ffprobeSrc (Join-Path $outDir "ffprobe.exe") -Force }
+Copy-Item $ffmpegSrc (Join-Path $outDir "ffmpeg.exe") -Force
 
 Write-Host "Publish complete: $outDir"
 Get-ChildItem $outDir | Select-Object Name, Length

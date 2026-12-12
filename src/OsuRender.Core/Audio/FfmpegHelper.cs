@@ -2,8 +2,8 @@ namespace OsuRender.Core.Audio;
 
 public static class FfmpegHelper
 {
-    public static string FindFfmpeg() => FindExe("ffmpeg.exe");
-    public static string FindFfprobe() => FindExe("ffprobe.exe");
+    public static string FindFfmpeg() => FindExe(OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+    public static string FindFfprobe() => FindExe(OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
 
     private static string FindExe(string name)
     {

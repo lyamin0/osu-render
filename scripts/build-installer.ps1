@@ -27,9 +27,16 @@ if (-not $iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found. Install via: winget install JRSoftware.InnoSetup --scope user"
 }
 
+$propsPath = Join-Path $repoRoot "Directory.Build.props"
+[xml]$propsXml = Get-Content $propsPath
+$appVersion = $propsXml.Project.PropertyGroup.Version.Trim()
+if (-not $appVersion) {
+    throw "Could not read <Version> from $propsPath"
+}
+
 $issPath = Join-Path $repoRoot "installer\OsuRender.iss"
-Write-Host "Building installer with $iscc..."
-& $iscc $issPath
+Write-Host "Building installer v$appVersion with $iscc..."
+& $iscc "/DMyAppVersion=$appVersion" $issPath
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC failed with exit code $LASTEXITCODE"
 }

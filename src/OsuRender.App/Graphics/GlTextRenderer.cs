@@ -14,6 +14,7 @@ public sealed class GlTextRenderer : IDisposable
 {
     private readonly GL _gl;
     private readonly Dictionary<string, GlTexture> _cache = new();
+    private readonly List<GlTexture> _scratchGlyphs = new(32);
     private const int MaxCacheEntries = 256;
 
     public GlTextRenderer(GL gl)
@@ -71,35 +72,39 @@ public sealed class GlTextRenderer : IDisposable
         Vector4 color,
         bool centerX = false,
         bool rightAlign = false,
-        bool bold = false)
+        bool bold = false,
+        bool shadow = true)
     {
-        if (string.IsNullOrEmpty(text)) return;
+        if (string.IsNullOrEmpty(text) || color.W <= 0.001f) return;
 
         // Render per-character from cached glyph textures so numbers don't thrash the cache every frame
         int sizeKey = Math.Clamp((int)MathF.Round(fontSizePx), 10, 160);
         float scale = fontSizePx / sizeKey;
 
-        var glyphs = new List<GlTexture>(text.Length);
+        _scratchGlyphs.Clear();
         float totalW = 0f;
-        foreach (char c in text)
+        for (int i = 0; i < text.Length; i++)
         {
+            char c = text[i];
             string key = $"{sizeKey}:{(bold ? 'B' : 'R')}:ch:{c}";
             if (!_cache.TryGetValue(key, out var tex))
             {
                 tex = RasterizeText(c.ToString(), sizeKey, bold, tight: true);
                 _cache[key] = tex;
             }
-            glyphs.Add(tex);
+            _scratchGlyphs.Add(tex);
             totalW += tex.Width * scale * 0.85f;
         }
 
         float x = centerX ? anchor.X - totalW * 0.5f : rightAlign ? anchor.X - totalW : anchor.X;
-        foreach (var g in glyphs)
+        for (int i = 0; i < _scratchGlyphs.Count; i++)
         {
+            var g = _scratchGlyphs[i];
             float w = g.Width * scale;
             float h = g.Height * scale;
             float adv = w * 0.85f;
-            batch.Draw(g, new Vector2(x + adv * 0.5f + 1.5f, anchor.Y + 1.5f), new Vector2(w, h), new Vector4(0, 0, 0, color.W * 0.6f));
+            if (shadow)
+                batch.Draw(g, new Vector2(x + adv * 0.5f + 1.5f, anchor.Y + 1.5f), new Vector2(w, h), new Vector4(0, 0, 0, color.W * 0.6f));
             batch.Draw(g, new Vector2(x + adv * 0.5f, anchor.Y), new Vector2(w, h), color);
             x += adv;
         }

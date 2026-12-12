@@ -6,7 +6,7 @@
 
 **Standalone Windows osu!standard replay renderer and real-time previewer**
 
-Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio, and FFmpeg (NVENC / libx264). Renders 100% offline, with optional one-click updates.
+Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio, and FFmpeg (NVENC / AMF / QSV / libx264). Renders 100% offline, with optional one-click updates.
 
 [![CI](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml/badge.svg)](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lyamin0/osu-render?color=FF5C9E&label=Download)](https://github.com/lyamin0/osu-render/releases/latest)
@@ -45,12 +45,13 @@ Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio
 
 ## Features
 
-- **Fast Hardware-Accelerated MP4 Export** — Renders `.osr` replays + `.osu` / `.osz` beatmaps directly to MP4 at 720p, 1080p, 1440p, 4K, or custom resolutions and 30 / 60 / 120 / 144 / 240 FPS. Supports NVIDIA **NVENC H.264 / HEVC** via triple-buffered OpenGL PBO readback with automatic **libx264** software fallback.
-- **Real-Time Preview with WASAPI Audio** — Watch any replay with synchronized music and hitsounds before exporting, with instant pause and seeking.
-- **Modern High-DPI Dark Launcher UI (`EN` / `RU`)** — Per-Monitor v2 DPI-aware osu!lazer-inspired Dear ImGui interface for razor-sharp text on 1080p, 2K, and 4K displays, featuring English default localization with a live `EN | RU` toggle, native Windows DWM dark titlebar, sidebar navigation, beatmap background preview card, one-click resolution/FPS preset chips, native file dialogs, and Drag & Drop support (`.osr`, `.osz`, `.osu`).
-- **Smart Auto-Detected osu! Library** — Automatically locates osu!stable via Windows Registry and drive scanning (excluding osu!lazer), reads `osu!.db` along with custom `BeatmapDirectory` paths from `osu!.*.cfg`, scans `Songs`, `Replays`, and `Skins`, and matches replays to beatmaps by MD5 hash.
-- **Full osu! Skin Support** — Parses `skin.ini`, `@2x` HD textures, animated elements, custom combo colors, and hitsound banks, backed by a clean built-in procedural fallback skin.
-- **Mods, Hit Simulation & Live PP** — Full visual and gameplay support for `HR`, `HD`, `EZ`, `DT`, `NC`, and `HT` (plus `NF`, `SO`, `PF`, `SD`, `FL` mod badges). Accurate osu!stable-style hit simulation drives combo, score, accuracy, HP, hit error bar, and live + final PP ported from `ppy/osu`.
+- **Fast Hardware-Accelerated MP4 Export & Motion Blur** — Renders `.osr` replays + `.osu` / `.osz` beatmaps directly to MP4 at 720p, 1080p, 1440p, 4K, 9:16 Shorts (`1080×1920`), or custom resolutions and 30 / 60 / 120 / 144 / 240 FPS. Supports **NVIDIA NVENC**, **AMD AMF**, and **Intel QSV** (H.264 / HEVC) via triple-buffered OpenGL PBO readback with automatic **libx264** software fallback, plus optional float16 sub-frame **Motion Blur** (`2x / 4x / 8x`).
+- **Quick Presets, Batch Queue & Headless CLI** — One-click export presets (`1080p 60`, `1080p 120`, `1440p 60`, `Shorts 9:16`), sequential **Batch Queue** rendering, and a headless `--render` CLI mode for scripting exports without opening the UI.
+- **Real-Time Preview with WASAPI Audio** — Watch any replay with synchronized music and hitsounds before exporting, with instant pause, keyboard seeking, and smooth drag-scrubbing along the progress bar.
+- **Modern High-DPI Dark Launcher UI (`EN` / `RU`, CJK Ready)** — Per-Monitor v2 DPI-aware osu!lazer-inspired Dear ImGui interface with Japanese/Korean/Chinese system font merging, English default localization with a live `EN | RU` toggle, replay sorting (`Date / Accuracy / Stars / Title`), virtualized scrolling, native dialogs, and Drag & Drop support (`.osr`, `.osz`, `.osu`).
+- **Smart Auto-Detected osu! Library** — Automatically locates osu!stable via Windows Registry and drive scanning (excluding osu!lazer), reads `osu!.db` along with custom `BeatmapDirectory` paths from `osu!.*.cfg`, scans `Songs`, `Replays`, optional `Data\r` autosaved replays, and `Skins`, and matches replays to beatmaps by MD5 hash.
+- **Full osu! Skin & Authentic Visual Fidelity** — Parses `skin.ini`, `@2x` HD textures, animated elements, custom combo colors, and hitsound banks (plus procedural fallback skin), with authentic AA-skirt sliders, snaking-in & snaking-out sliders, configurable slider body opacity, osu! authentic or continuous cursor trails, hit lighting, spinner/slider audio loops, and clean results screen.
+- **Mods, Hit Simulation & danser-Style HUD** — Full visual and gameplay support for `HR`, `HD`, `EZ`, `DT`, `NC`, `HT`, and `FL` Flashlight vignette (plus `NF`, `SO`, `PF`, `SD`, `V2` mod badges). Top-left danser-style Live PP + `100 / 50 / Miss` counters, Strain Graph, Hit Error Meter, Key Overlay, and Results Screen with UR / cv.UR.
 - **In-App Update Notifications & 1-Click Auto-Updater** — Automatically checks GitHub Releases on startup (toggleable in Visuals settings) and lets you download and install new releases in one click without losing your saved settings.
 - **Persistent Settings & Custom Defaults** — All selections (language, default skin, osu! folder, resolution, FPS, codec, audio volumes, dim, and HUD toggles) are automatically saved in `%LOCALAPPDATA%\OsuRender\`. You can pin your favorite skin as default or save/restore your entire custom defaults profile in one click. Factory defaults: 90% background dim, 70% music volume, 50% hitsound volume.
 - **Offline Rendering** — No accounts, API keys, or cloud services required (startup update check is optional and can be turned off).
@@ -61,11 +62,11 @@ Built from scratch in C# / .NET 8 with OpenGL 3.3 (Silk.NET), Dear ImGui, NAudio
 
 | Category | Metric | Result |
 | :--- | :--- | :--- |
-| **Export Speed (RTX 4060)** | 1080p @ 60 FPS (`h264_nvenc`) | **~1,651 render FPS** (~27× realtime) |
-| **Export Speed (RTX 4060)** | 720p @ 120 FPS (`h264_nvenc`) | **~3,921 render FPS** (~32× realtime) |
+| **Export Speed (RTX 4060)** | 1080p @ 60 FPS (`h264_nvenc`) | **~1,850 render FPS** (~30× realtime) |
+| **Export Speed (RTX 4060)** | 720p @ 120 FPS (`h264_nvenc`) | **~4,990 render FPS** (~41× realtime) |
 | **Hit Simulation** | Completed osu!standard test replays | **20 / 23 exact**; **23 / 23 within ≤ 2 hits** |
-| **Star Rating** | vs. `rosu-pp-py` 4.0.2 | **≤ 0.03%** max error |
-| **Performance Points (PP)** | vs. `rosu-pp-py` 4.0.2 | **≤ 0.61%** max error |
+| **Star Rating** | vs. `rosu-pp-py` 4.0.2 (`lazer=False`) | **≤ 0.02%** max error |
+| **Performance Points (PP)** | vs. `rosu-pp-py` 4.0.2 (`lazer=False`) | **≤ 0.05%** max error |
 
 ---
 
@@ -120,9 +121,9 @@ dotnet run --project src\OsuRender.App -c Release
 | :--- | :--- |
 | `Space` | Play / Pause |
 | `Left` / `Right` | Seek backward / forward by 5 seconds |
-| Click bottom progress bar | Jump directly to timestamp |
+| Click or drag bottom progress bar | Jump / scrub smoothly to timestamp |
 | `Esc` | Exit preview and return to launcher |
-| Drag & Drop (in launcher) | Load `.osr`, `.osz`, or `.osu` files directly |
+| `OsuRender.exe --render --osr ... --osu ... --out ...` | Headless CLI render (`--width`, `--height`, `--fps`, `--codec`, `--motion-blur`) |
 
 ---
 

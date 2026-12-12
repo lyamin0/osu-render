@@ -91,7 +91,8 @@ public sealed class OsuDifficultyHitObject
         double clockRate,
         BeatmapDifficulty diff,
         List<OsuDifficultyHitObject> objects,
-        int index)
+        int index,
+        OsuDifficultyHitObject? firstObjectHelper = null)
     {
         _objects = objects;
         Index = index;
@@ -111,8 +112,8 @@ public sealed class OsuDifficultyHitObject
         SmallCircleBonus = Math.Max(1.0, 1.0 + (30.0 - Radius) / 40.0);
         HitWindowGreat = 2.0 * (79.5 - 6.0 * diff.OD) / clockRate;
 
-        _lastLastObj = index > 1 ? objects[index - 2] : null;
-        _lastObj = index > 0 ? objects[index - 1] : null;
+        _lastLastObj = index > 1 ? objects[index - 2] : (index == 1 ? firstObjectHelper : null);
+        _lastObj = index > 0 ? objects[index - 1] : firstObjectHelper;
 
         ComputeSliderCursorPosition();
         SetDistances(clockRate);
@@ -136,13 +137,14 @@ public sealed class OsuDifficultyHitObject
         double fadeInStart = BaseObject.Time - TimePreempt;
         if (hidden)
         {
-            double fadeOutStart = fadeInStart + TimeFadeIn;
+            double fadeInDur = TimePreempt * 0.4;
+            double fadeOutStart = fadeInStart + fadeInDur;
             double fadeOutDur = TimePreempt * 0.3;
             return Math.Min(
-                Math.Clamp((time - fadeInStart) / TimeFadeIn, 0.0, 1.0),
-                1.0 - Math.Clamp((time - fadeOutStart) / fadeOutDur, 0.0, 1.0));
+                Math.Clamp((time - fadeInStart) / Math.Max(1.0, fadeInDur), 0.0, 1.0),
+                1.0 - Math.Clamp((time - fadeOutStart) / Math.Max(1.0, fadeOutDur), 0.0, 1.0));
         }
-        return Math.Clamp((time - fadeInStart) / TimeFadeIn, 0.0, 1.0);
+        return Math.Clamp((time - fadeInStart) / Math.Max(1.0, TimeFadeIn), 0.0, 1.0);
     }
 
     public double GetDoubletapness(OsuDifficultyHitObject? next)

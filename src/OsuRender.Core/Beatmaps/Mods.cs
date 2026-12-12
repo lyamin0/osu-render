@@ -86,7 +86,10 @@ public static class ModsExtensions
         if (mods.HasFlag(Mods.Flashlight)) list.Add("FL");
         if (mods.HasFlag(Mods.SpunOut)) list.Add("SO");
         if (mods.HasFlag(Mods.Relax)) list.Add("RX");
+        if (mods.HasFlag(Mods.Relax2)) list.Add("AP");
         if (mods.HasFlag(Mods.Autoplay)) list.Add("AT");
+        if (mods.HasFlag(Mods.Cinema)) list.Add("CM");
+        if (mods.HasFlag(Mods.TouchDevice)) list.Add("TD");
         if (mods.HasFlag(Mods.ScoreV2)) list.Add("V2");
         return list;
     }

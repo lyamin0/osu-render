@@ -14,16 +14,16 @@ if (-not $Force -and (Test-Path $ffmpegDst) -and (Test-Path $ffprobeDst)) {
     return
 }
 
-$url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+$url = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip"
+$expectedSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("osurender-ffmpeg-" + [System.Guid]::NewGuid().ToString("N"))
-$zipPath = Join-Path $tempDir "ffmpeg-release-essentials.zip"
+$zipPath = Join-Path $tempDir "ffmpeg-9.1-essentials_build.zip"
 $extractDir = Join-Path $tempDir "extracted"
 
 try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
-    Write-Host "Downloading FFmpeg essentials from $url..."
+    Write-Host "Downloading FFmpeg 9.1 essentials from $url..."
     $prevProgress = $ProgressPreference
     $ProgressPreference = "SilentlyContinue"
     try {
@@ -31,6 +31,11 @@ try {
     }
     finally {
         $ProgressPreference = $prevProgress
+    }
+
+    $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualSha256 -ne $expectedSha256) {
+        throw "SHA-256 verification failed for $zipPath. Expected $expectedSha256, got $actualSha256."
     }
 
     Write-Host "Extracting archive..."

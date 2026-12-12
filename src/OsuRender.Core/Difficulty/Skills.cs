@@ -53,17 +53,24 @@ public abstract class StrainSkill
         return difficulty;
     }
 
-    public double CountTopWeightedStrains()
+    public double CountTopWeightedStrains() => CountTopWeightedStrains(DifficultyValue());
+
+    public double CountTopWeightedStrains(double difficultyValue)
     {
         if (ObjectStrains.Count == 0) return 0.0;
-        double consistentTopStrain = DifficultyValue() / 10;
+        double consistentTopStrain = difficultyValue / 10;
         if (consistentTopStrain == 0) return ObjectStrains.Count;
-        return ObjectStrains.Sum(s => 1.1 / (1 + Math.Exp(-10 * (s / consistentTopStrain - 0.88))));
+        double sum = 0.0;
+        for (int i = 0; i < ObjectStrains.Count; i++)
+            sum += 1.1 / (1 + Math.Exp(-10 * (ObjectStrains[i] / consistentTopStrain - 0.88)));
+        return sum;
     }
 }
 
 public abstract class OsuStrainSkill : StrainSkill
 {
+    private readonly List<double> _workStrains = new();
+
     protected virtual int ReducedSectionCount => 10;
     protected virtual double ReducedStrainBaseline => 0.75;
 
@@ -71,19 +78,42 @@ public abstract class OsuStrainSkill : StrainSkill
 
     public override double DifficultyValue()
     {
-        double difficulty = 0;
-        double weight = 1;
-
-        var strains = GetCurrentStrainPeaks().Where(p => p > 0).OrderDescending().ToList();
-        for (int i = 0; i < Math.Min(strains.Count, ReducedSectionCount); i++)
+        _workStrains.Clear();
+        foreach (double p in GetCurrentStrainPeaks())
         {
-            double scale = Math.Log10(DiffUtils.Lerp(1, 10, Math.Clamp((float)i / ReducedSectionCount, 0, 1)));
-            strains[i] *= DiffUtils.Lerp(ReducedStrainBaseline, 1.0, scale);
+            if (p > 0) _workStrains.Add(p);
         }
 
-        foreach (double strain in strains.OrderDescending())
+        int count = _workStrains.Count;
+        if (count == 0) return 0;
+
+        _workStrains.Sort((a, b) => b.CompareTo(a));
+
+        int reducedCount = Math.Min(count, ReducedSectionCount);
+        for (int i = 0; i < reducedCount; i++)
         {
-            difficulty += strain * weight;
+            double scale = Math.Log10(DiffUtils.Lerp(1, 10, Math.Clamp((float)i / ReducedSectionCount, 0, 1)));
+            _workStrains[i] *= DiffUtils.Lerp(ReducedStrainBaseline, 1.0, scale);
+        }
+
+        // Re-insert only the modified prefix into the already descending-sorted array (avoids second full sort)
+        for (int i = reducedCount - 1; i >= 0; i--)
+        {
+            double val = _workStrains[i];
+            int j = i + 1;
+            while (j < count && _workStrains[j] > val)
+            {
+                _workStrains[j - 1] = _workStrains[j];
+                j++;
+            }
+            _workStrains[j - 1] = val;
+        }
+
+        double difficulty = 0;
+        double weight = 1;
+        for (int i = 0; i < count; i++)
+        {
+            difficulty += _workStrains[i] * weight;
             weight *= DecayWeight;
         }
         return difficulty;
@@ -92,12 +122,15 @@ public abstract class OsuStrainSkill : StrainSkill
     public static double DifficultyToPerformance(double difficulty) =>
         Math.Pow(5.0 * Math.Max(1.0, difficulty / 0.0675) - 4.0, 3.0) / 100000.0;
 
-    public static double CountTopWeightedSliders(IReadOnlyCollection<double> sliderStrains, double difficultyValue)
+    public static double CountTopWeightedSliders(IReadOnlyList<double> sliderStrains, double difficultyValue)
     {
         if (sliderStrains.Count == 0) return 0;
         double consistentTopStrain = difficultyValue / 10;
         if (consistentTopStrain == 0) return 0;
-        return sliderStrains.Sum(s => DiffUtils.Logistic(s / consistentTopStrain, 0.88, 10, 1.1));
+        double sum = 0;
+        for (int i = 0; i < sliderStrains.Count; i++)
+            sum += DiffUtils.Logistic(sliderStrains[i] / consistentTopStrain, 0.88, 10, 1.1);
+        return sum;
     }
 }
 
@@ -135,6 +168,7 @@ public sealed class AimSkill : OsuStrainSkill
     }
 
     public double CountTopWeightedSliders() => CountTopWeightedSliders(_sliderStrains, DifficultyValue());
+    public double CountTopWeightedSliders(double difficultyValue) => CountTopWeightedSliders(_sliderStrains, difficultyValue);
 }
 
 public sealed class SpeedSkill : OsuStrainSkill
@@ -176,6 +210,7 @@ public sealed class SpeedSkill : OsuStrainSkill
     }
 
     public double CountTopWeightedSliders() => CountTopWeightedSliders(_sliderStrains, DifficultyValue());
+    public double CountTopWeightedSliders(double difficultyValue) => CountTopWeightedSliders(_sliderStrains, difficultyValue);
 }
 
 public sealed class FlashlightSkill : StrainSkill

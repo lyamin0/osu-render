@@ -1,7 +1,10 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using OsuRender.Core.Settings;
 
 namespace OsuRender.Core.Updates;
 
@@ -11,22 +14,40 @@ public sealed record UpdateInfo(
     string HtmlUrl,
     string ReleaseNotes,
     string AssetDownloadUrl,
-    long AssetSizeBytes);
+    long AssetSizeBytes,
+    string ChecksumDownloadUrl = "");
 
 public static class AppUpdater
 {
     public const string LatestReleaseApiUrl = "https://api.github.com/repos/lyamin0/osu-render/releases/latest";
     public const string InstallerAssetName = "OsuRender-Setup.exe";
+    public const string ChecksumsAssetName = "checksums.txt";
+    private const int ReadInactivityTimeoutMs = 30000;
+
+    private static readonly HashSet<string> AllowedHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    };
 
     private static readonly HttpClient CheckHttpClient = new()
     {
-        Timeout = TimeSpan.FromSeconds(8)
+        Timeout = TimeSpan.FromSeconds(10)
     };
 
     private static readonly HttpClient DownloadHttpClient = new()
     {
         Timeout = Timeout.InfiniteTimeSpan
     };
+
+    public static bool IsAllowedGitHubUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
+        if (!uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        return AllowedHosts.Contains(uri.Host);
+    }
 
     public static Version? ParseVersion(string? raw)
     {
@@ -48,14 +69,117 @@ public static class AppUpdater
         return new Version(parsed.Major, parsed.Minor, build);
     }
 
-    public static bool IsNewerVersion(string currentVersion, string latestTag)
+    private static bool TryParseSemVer(string? raw, out Version core, out string? preRelease)
     {
-        Version? current = ParseVersion(currentVersion);
-        Version? latest = ParseVersion(latestTag);
-        if (current == null || latest == null)
+        core = new Version(0, 0, 0);
+        preRelease = null;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        string s = raw.Trim();
+        if (s.StartsWith('v') || s.StartsWith('V'))
+            s = s[1..];
+
+        int plusIdx = s.IndexOf('+');
+        if (plusIdx >= 0)
+            s = s[..plusIdx];
+
+        int dashIdx = s.IndexOf('-');
+        if (dashIdx >= 0)
+        {
+            preRelease = s[(dashIdx + 1)..];
+            if (string.IsNullOrEmpty(preRelease)) preRelease = null;
+            s = s[..dashIdx];
+        }
+
+        if (!Version.TryParse(s, out var parsed))
             return false;
 
-        return latest > current;
+        core = new Version(parsed.Major, parsed.Minor, parsed.Build < 0 ? 0 : parsed.Build);
+        return true;
+    }
+
+    private static int CompareSemVer(Version aCore, string? aPre, Version bCore, string? bPre)
+    {
+        int coreCmp = aCore.CompareTo(bCore);
+        if (coreCmp != 0) return coreCmp;
+
+        if (aPre == null && bPre == null) return 0;
+        if (aPre == null) return 1;  // Release > prerelease
+        if (bPre == null) return -1; // Prerelease < release
+
+        var pa = aPre.Split('.');
+        var pb = bPre.Split('.');
+        int len = Math.Max(pa.Length, pb.Length);
+        for (int i = 0; i < len; i++)
+        {
+            if (i >= pa.Length) return -1;
+            if (i >= pb.Length) return 1;
+
+            bool na = int.TryParse(pa[i], out int va);
+            bool nb = int.TryParse(pb[i], out int vb);
+            if (na && nb)
+            {
+                int cmp = va.CompareTo(vb);
+                if (cmp != 0) return cmp;
+            }
+            else if (na != nb)
+            {
+                return na ? -1 : 1; // Numeric < non-numeric per SemVer 2.0.0
+            }
+            else
+            {
+                int cmp = string.CompareOrdinal(pa[i], pb[i]);
+                if (cmp != 0) return cmp;
+            }
+        }
+        return 0;
+    }
+
+    public static bool IsNewerVersion(string currentVersion, string latestTag)
+    {
+        if (!TryParseSemVer(currentVersion, out var curCore, out var curPre))
+            return false;
+        if (!TryParseSemVer(latestTag, out var latCore, out var latPre))
+            return false;
+
+        return CompareSemVer(latCore, latPre, curCore, curPre) > 0;
+    }
+
+    public static string? ParseSha256FromChecksums(string checksumsText, string targetAssetName = InstallerAssetName)
+    {
+        if (string.IsNullOrWhiteSpace(checksumsText)) return null;
+        foreach (var rawLine in checksumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+
+            // Format: "<64-hex>  OsuRender-Setup.exe" or "<64-hex> *OsuRender-Setup.exe" or "SHA256 (OsuRender-Setup.exe) = <64-hex>"
+            var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && IsHexSha256(parts[0]))
+            {
+                string fname = parts[^1].TrimStart('*');
+                if (fname.Equals(targetAssetName, StringComparison.OrdinalIgnoreCase) ||
+                    Path.GetFileName(fname).Equals(targetAssetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return parts[0].ToLowerInvariant();
+                }
+            }
+            else if (parts.Length >= 3 && IsHexSha256(parts[^1]) && line.Contains(targetAssetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return parts[^1].ToLowerInvariant();
+            }
+        }
+        return null;
+    }
+
+    private static bool IsHexSha256(string s)
+    {
+        if (s.Length != 64) return false;
+        foreach (char c in s)
+        {
+            if (!Uri.IsHexDigit(c)) return false;
+        }
+        return true;
     }
 
     public static UpdateInfo? ParseLatestReleaseJson(string json, string currentVersion)
@@ -68,6 +192,11 @@ public static class AppUpdater
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
+                return null;
+
+            if (root.TryGetProperty("draft", out var draftProp) && draftProp.ValueKind == JsonValueKind.True)
+                return null;
+            if (root.TryGetProperty("prerelease", out var preProp) && preProp.ValueKind == JsonValueKind.True)
                 return null;
 
             if (!root.TryGetProperty("tag_name", out var tagProp) || tagProp.ValueKind != JsonValueKind.String)
@@ -84,6 +213,8 @@ public static class AppUpdater
             string htmlUrl = root.TryGetProperty("html_url", out var urlProp) && urlProp.ValueKind == JsonValueKind.String
                 ? urlProp.GetString() ?? string.Empty
                 : string.Empty;
+            if (!string.IsNullOrEmpty(htmlUrl) && !IsAllowedGitHubUrl(htmlUrl))
+                htmlUrl = string.Empty;
 
             string releaseNotes = root.TryGetProperty("body", out var bodyProp) && bodyProp.ValueKind == JsonValueKind.String
                 ? bodyProp.GetString() ?? string.Empty
@@ -92,6 +223,10 @@ public static class AppUpdater
             if (!root.TryGetProperty("assets", out var assetsProp) || assetsProp.ValueKind != JsonValueKind.Array)
                 return null;
 
+            string? installerUrl = null;
+            long installerSize = 0;
+            string? checksumUrl = null;
+
             foreach (var asset in assetsProp.EnumerateArray())
             {
                 if (asset.ValueKind != JsonValueKind.Object)
@@ -99,26 +234,30 @@ public static class AppUpdater
 
                 if (!asset.TryGetProperty("name", out var nameProp) || nameProp.ValueKind != JsonValueKind.String)
                     continue;
-
-                string? assetName = nameProp.GetString();
-                if (!InstallerAssetName.Equals(assetName, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
                 if (!asset.TryGetProperty("browser_download_url", out var dlProp) || dlProp.ValueKind != JsonValueKind.String)
                     continue;
 
-                string? downloadUrl = dlProp.GetString();
-                if (string.IsNullOrWhiteSpace(downloadUrl))
+                string? assetName = nameProp.GetString();
+                string? dlUrl = dlProp.GetString();
+                if (string.IsNullOrWhiteSpace(assetName) || !IsAllowedGitHubUrl(dlUrl))
                     continue;
 
-                long size = 0;
-                if (asset.TryGetProperty("size", out var sizeProp) && sizeProp.TryGetInt64(out long parsedSize))
-                    size = parsedSize;
-
-                return new UpdateInfo(tagName, latestVersion, htmlUrl, releaseNotes, downloadUrl, size);
+                if (InstallerAssetName.Equals(assetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    installerUrl = dlUrl;
+                    if (asset.TryGetProperty("size", out var sizeProp) && sizeProp.TryGetInt64(out long parsedSize))
+                        installerSize = parsedSize;
+                }
+                else if (ChecksumsAssetName.Equals(assetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    checksumUrl = dlUrl;
+                }
             }
 
-            return null;
+            if (string.IsNullOrWhiteSpace(installerUrl) || string.IsNullOrWhiteSpace(checksumUrl))
+                return null;
+
+            return new UpdateInfo(tagName, latestVersion, htmlUrl, releaseNotes, installerUrl, installerSize, checksumUrl);
         }
         catch
         {
@@ -154,12 +293,26 @@ public static class AppUpdater
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(info);
-        if (string.IsNullOrWhiteSpace(info.AssetDownloadUrl))
-            throw new ArgumentException("AssetDownloadUrl must not be empty.", nameof(info));
+        if (!IsAllowedGitHubUrl(info.AssetDownloadUrl))
+            throw new ArgumentException("AssetDownloadUrl must be a valid HTTPS GitHub URL.", nameof(info));
+        if (!IsAllowedGitHubUrl(info.ChecksumDownloadUrl))
+            throw new ArgumentException("ChecksumDownloadUrl must be a valid HTTPS GitHub URL.", nameof(info));
 
+        // 1. Fetch and parse expected SHA-256 from checksums.txt first
+        using var csReq = new HttpRequestMessage(HttpMethod.Get, info.ChecksumDownloadUrl);
+        csReq.Headers.TryAddWithoutValidation("User-Agent", "OsuRender");
+        using var csResp = await CheckHttpClient.SendAsync(csReq, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        csResp.EnsureSuccessStatusCode();
+        string checksumsText = await csResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        string? expectedSha256 = ParseSha256FromChecksums(checksumsText, InstallerAssetName);
+        if (string.IsNullOrEmpty(expectedSha256))
+            throw new InvalidDataException($"Release {ChecksumsAssetName} does not contain a valid SHA-256 for {InstallerAssetName}.");
+
+        // 2. Store downloaded installer inside a private per-attempt directory under %LOCALAPPDATA%\OsuRender\Updates\<guid>
         string sanitizedTag = SanitizeTagForFileName(info.VersionTag);
-        string tempDir = Path.GetTempPath();
-        string finalPath = Path.Combine(tempDir, $"OsuRender-Setup-{sanitizedTag}.exe");
+        string updateDir = Path.Combine(AppSettings.AppDataDirectory, "Updates", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(updateDir);
+        string finalPath = Path.Combine(updateDir, $"OsuRender-Setup-{sanitizedTag}.exe");
         string partPath = finalPath + ".part";
 
         try
@@ -178,15 +331,33 @@ public static class AppUpdater
             await using (var dst = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
             {
                 byte[] buffer = new byte[81920];
-                int read;
-                while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                while (true)
                 {
+                    using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    chunkTimeoutCts.CancelAfter(ReadInactivityTimeoutMs);
+                    int read = await src.ReadAsync(buffer, chunkTimeoutCts.Token).ConfigureAwait(false);
+                    if (read <= 0) break;
+
                     await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                     downloaded += read;
                     progress?.Report((downloaded, total));
                 }
                 await dst.FlushAsync(ct).ConfigureAwait(false);
             }
+
+            if (downloaded <= 0 || (total > 0 && downloaded != total))
+                throw new InvalidDataException($"Incomplete installer download ({downloaded}/{total} bytes).");
+
+            // 3. Verify SHA-256 before moving to final executable path
+            string actualSha256;
+            await using (var verifyFs = File.OpenRead(partPath))
+            {
+                byte[] hashBytes = await SHA256.HashDataAsync(verifyFs, ct).ConfigureAwait(false);
+                actualSha256 = Convert.ToHexString(hashBytes).ToLowerInvariant();
+            }
+
+            if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Installer SHA-256 verification failed (expected {expectedSha256}, got {actualSha256}).");
 
             File.Move(partPath, finalPath, overwrite: true);
             return finalPath;
@@ -195,8 +366,9 @@ public static class AppUpdater
         {
             try
             {
-                if (File.Exists(partPath))
-                    File.Delete(partPath);
+                if (File.Exists(partPath)) File.Delete(partPath);
+                if (File.Exists(finalPath)) File.Delete(finalPath);
+                if (Directory.Exists(updateDir)) Directory.Delete(updateDir, recursive: true);
             }
             catch { }
             throw;
@@ -207,11 +379,20 @@ public static class AppUpdater
     {
         if (string.IsNullOrWhiteSpace(installerPath))
             throw new ArgumentException("Installer path must not be empty.", nameof(installerPath));
+        if (!File.Exists(installerPath))
+            throw new FileNotFoundException("Downloaded installer was not found.", installerPath);
 
-        Process.Start(new ProcessStartInfo(installerPath, "/SILENT /CLOSEAPPLICATIONS /AUTOSTART")
+        try
         {
-            UseShellExecute = true
-        });
+            using var proc = Process.Start(new ProcessStartInfo(installerPath, "/SILENT /CLOSEAPPLICATIONS /AUTOSTART")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            throw new OperationCanceledException("Installation was cancelled at UAC prompt.", ex);
+        }
     }
 
     private static string SanitizeTagForFileName(string? tag)

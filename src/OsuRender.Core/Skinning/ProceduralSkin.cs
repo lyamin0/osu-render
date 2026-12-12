@@ -14,7 +14,7 @@ public static class ProceduralSkin
         Ensure(skin, "hitcircleoverlay", () => MakeRing(256, 256, 118, 12f, new Vector4(1, 1, 1, 0.95f)));
         Ensure(skin, "approachcircle", () => MakeRing(256, 256, 118, 8f, new Vector4(1, 1, 1, 0.95f)));
         if (!skin.Textures.ContainsKey("sliderb") && !skin.Textures.ContainsKey("sliderb0"))
-            skin.Textures["sliderb0"] = new[] { MakeSliderBall(128) };
+            skin.Textures["sliderb"] = new[] { MakeSliderBall(128) };
         Ensure(skin, "sliderfollowcircle", () => MakeFollowCircle(256));
         Ensure(skin, "sliderscorepoint", () => MakeDisc(32, 10, new Vector4(1, 1, 1, 0.95f)));
         Ensure(skin, "reversearrow", () => MakeArrow(128));
@@ -46,14 +46,14 @@ public static class ProceduralSkin
             char ch = (char)('0' + d);
             Ensure(skin, $"{hcPrefix}-{d}", () => MakeGlyph(64, 80, ch));
             Ensure(skin, $"{scPrefix}-{d}", () => MakeGlyph(48, 64, ch));
-            if (!cbPrefix.Equals(scPrefix, StringComparison.OrdinalIgnoreCase) && !skin.Textures.ContainsKey($"{scPrefix}-{d}"))
+            if (!cbPrefix.Equals(scPrefix, StringComparison.OrdinalIgnoreCase) && !skin.Textures.ContainsKey($"{cbPrefix}-{d}"))
                 Ensure(skin, $"{cbPrefix}-{d}", () => MakeGlyph(48, 64, ch));
         }
         Ensure(skin, $"{scPrefix}-dot", () => MakeGlyph(24, 64, '.'));
         Ensure(skin, $"{scPrefix}-percent", () => MakeGlyph(48, 64, '%'));
         Ensure(skin, $"{scPrefix}-x", () => MakeGlyph(40, 64, 'x'));
         Ensure(skin, $"{scPrefix}-comma", () => MakeGlyph(24, 64, ','));
-        if (!cbPrefix.Equals(scPrefix, StringComparison.OrdinalIgnoreCase) && !skin.Textures.ContainsKey($"{scPrefix}-x"))
+        if (!cbPrefix.Equals(scPrefix, StringComparison.OrdinalIgnoreCase) && !skin.Textures.ContainsKey($"{cbPrefix}-x"))
             Ensure(skin, $"{cbPrefix}-x", () => MakeGlyph(40, 64, 'x'));
     }
 
@@ -177,11 +177,9 @@ public static class ProceduralSkin
         {
             float dx = x - c;
             float dy = MathF.Abs(y - c);
-            // Right-pointing chevron
-            float d1 = MathF.Abs((dx + dy) - 18f);
-            float d2 = MathF.Abs((dx - dy) + 18f);
+            // Right-pointing chevron (dy is mirrored via Abs)
             bool inWing = dx >= -16 && dx <= 22 && dy <= 28;
-            float dist = MathF.Min(d1, inWing ? MathF.Abs(dx + dy - 18f) : 100f);
+            float dist = inWing ? MathF.Abs(dx + dy - 18f) : 100f;
             if (dx < 0 && dy < 4.5f && dx > -24) dist = MathF.Min(dist, dy);
             float a = Math.Clamp(4.5f - dist, 0f, 1.5f) / 1.5f;
             if (a <= 0 || !inWing && !(dx < 0 && dx > -24 && dy < 5f)) continue;

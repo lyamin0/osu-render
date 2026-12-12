@@ -41,7 +41,7 @@ public sealed record ShakeEvent(double Time, HitObject HitObject);
 
 public sealed record TimelineSample(
     double Time,
-    int Score,
+    long Score,
     int Combo,
     int MaxCombo,
     double Accuracy,
@@ -77,15 +77,19 @@ public sealed class SimulationResult
     public int CountGeki { get; set; }
     public int CountKatu { get; set; }
     public int MaxCombo { get; set; }
-    public int TotalScore { get; set; }
+    public long TotalScore { get; set; }
     public double Accuracy { get; set; }
     public RankGrade Grade { get; set; }
+    public double UnstableRate { get; set; }
+    public double ConvertedUnstableRate { get; set; }
 
     public double TotalPp { get; set; }
     public double AimPp { get; set; }
     public double SpeedPp { get; set; }
     public double AccPp { get; set; }
+    public double FlashlightPp { get; set; }
     public double StarRating { get; set; }
+    public float[] StrainGraph { get; set; } = Array.Empty<float>();
 
     /// <summary>
     /// Per-slider tracking intervals [start, end] for visual follow circle scaling.

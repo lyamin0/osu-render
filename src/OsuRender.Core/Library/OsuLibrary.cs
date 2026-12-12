@@ -1,4 +1,6 @@
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using OsuRender.Core.Beatmaps;
@@ -55,39 +57,46 @@ public sealed class OsuLibrary
             return configuredPath!;
 
         // 2. Windows Registry (protocol handlers and uninstall entries)
-        string? regDir = TryDetectFromCommandRegistry(Registry.ClassesRoot, @"osu\shell\open\command")
-                      ?? TryDetectFromCommandRegistry(Registry.CurrentUser, @"Software\Classes\osu\shell\open\command")
-                      ?? TryDetectFromUninstallRegistry();
-        if (IsValidOsuDir(regDir))
-            return regDir!;
+        if (OperatingSystem.IsWindows())
+        {
+            string? regDir = TryDetectFromCommandRegistry(Registry.ClassesRoot, @"osu\shell\open\command")
+                          ?? TryDetectFromCommandRegistry(Registry.CurrentUser, @"Software\Classes\osu\shell\open\command")
+                          ?? TryDetectFromUninstallRegistry();
+            if (IsValidOsuDir(regDir))
+                return regDir!;
+        }
 
         // 3. Default %LOCALAPPDATA%\osu! (only if actually populated/valid)
         string localApp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "osu!");
         if (IsValidOsuDir(localApp))
             return localApp;
 
-        // 4. Probe fixed/removable drives
+        // 4. Probe Fixed drives before Removable drives
         string[] probeSubpaths = { "osu!", @"Games\osu!", @"Program Files\osu!", @"Program Files (x86)\osu!" };
-        foreach (var drive in DriveInfo.GetDrives())
+        foreach (var targetType in new[] { DriveType.Fixed, DriveType.Removable })
         {
-            if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable))
-                continue;
-            try
+            foreach (var drive in DriveInfo.GetDrives())
             {
-                if (!drive.IsReady) continue;
-                foreach (var sub in probeSubpaths)
+                if (drive.DriveType != targetType)
+                    continue;
+                try
                 {
-                    string candidate = Path.Combine(drive.RootDirectory.FullName, sub);
-                    if (IsValidOsuDir(candidate))
-                        return candidate;
+                    if (!drive.IsReady) continue;
+                    foreach (var sub in probeSubpaths)
+                    {
+                        string candidate = Path.Combine(drive.RootDirectory.FullName, sub);
+                        if (IsValidOsuDir(candidate))
+                            return candidate;
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
 
         return string.Empty;
     }
 
+    [SupportedOSPlatform("windows")]
     private static string? TryDetectFromCommandRegistry(RegistryKey root, string subKeyPath)
     {
         try
@@ -104,6 +113,7 @@ public sealed class OsuLibrary
         return null;
     }
 
+    [SupportedOSPlatform("windows")]
     private static string? TryDetectFromUninstallRegistry()
     {
         var roots = new (RegistryKey Root, string Path)[]
@@ -285,13 +295,13 @@ public sealed class OsuLibrary
         return fallback;
     }
 
-    public void Load(string osuPath)
+    public void Load(string osuPath, bool scanAutosavedReplays = false)
     {
         OsuPath = osuPath;
         SongsDirectory = ResolveSongsDirectory(osuPath);
         BeatmapIndex = LoadBeatmapIndex(osuPath);
         Skins = ListSkins(osuPath);
-        Replays = ListReplays(osuPath, BeatmapIndex);
+        Replays = ListReplays(osuPath, BeatmapIndex, scanAutosavedReplays);
     }
 
     public static List<string> ListSkins(string osuPath)
@@ -334,7 +344,87 @@ public sealed class OsuLibrary
         return ScanSongsWithCache(osuPath);
     }
 
-    private sealed record CachedMap(string Path, long MtimeTicks, string Md5, string Artist, string Title, string Version);
+    private sealed record CachedMap(
+        string Path,
+        long MtimeTicks,
+        string Md5,
+        string Artist,
+        string Title,
+        string Version,
+        string Creator = "",
+        byte Mode = 0,
+        string AudioFilename = "");
+
+    private static string GetSongsCachePath(string osuPath)
+    {
+        string normalized = Path.GetFullPath(osuPath).ToUpperInvariant();
+        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..12].ToLowerInvariant();
+        return Path.Combine(AppSettings.AppDataDirectory, $"cache_{hash}.json");
+    }
+
+    private static CachedMap ParseOsuHeaderOnly(string osuFile, long mtimeTicks)
+    {
+        using var fs = File.OpenRead(osuFile);
+        string md5 = Convert.ToHexString(MD5.HashData(fs)).ToLowerInvariant();
+        fs.Position = 0;
+
+        string artist = string.Empty;
+        string title = string.Empty;
+        string creator = string.Empty;
+        string version = string.Empty;
+        string audioFilename = string.Empty;
+        byte mode = 0;
+
+        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        string section = string.Empty;
+        bool seenGeneral = false, seenMetadata = false;
+        string? rawLine;
+        while ((rawLine = sr.ReadLine()) != null)
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith("//"))
+                continue;
+
+            if (line.StartsWith('[') && line.EndsWith(']'))
+            {
+                section = line;
+                if (section.Equals("[General]", StringComparison.OrdinalIgnoreCase))
+                    seenGeneral = true;
+                else if (section.Equals("[Metadata]", StringComparison.OrdinalIgnoreCase))
+                    seenMetadata = true;
+                else if (seenGeneral && seenMetadata)
+                    break;
+                continue;
+            }
+
+            int colon = line.IndexOf(':');
+            if (colon <= 0) continue;
+
+            string key = line[..colon].Trim();
+            string val = line[(colon + 1)..].Trim();
+
+            if (section.Equals("[General]", StringComparison.OrdinalIgnoreCase))
+            {
+                if (key.Equals("AudioFilename", StringComparison.OrdinalIgnoreCase))
+                    audioFilename = val;
+                else if (key.Equals("Mode", StringComparison.OrdinalIgnoreCase) && byte.TryParse(val, out byte parsedMode))
+                    mode = parsedMode;
+            }
+            else if (section.Equals("[Metadata]", StringComparison.OrdinalIgnoreCase))
+            {
+                if (key.Equals("Artist", StringComparison.OrdinalIgnoreCase))
+                    artist = val;
+                else if (key.Equals("Title", StringComparison.OrdinalIgnoreCase))
+                    title = val;
+                else if (key.Equals("Creator", StringComparison.OrdinalIgnoreCase))
+                    creator = val;
+                else if (key.Equals("Version", StringComparison.OrdinalIgnoreCase))
+                    version = val;
+            }
+        }
+
+        return new CachedMap(osuFile, mtimeTicks, md5, artist, title, version, creator, mode, audioFilename);
+    }
 
     private static Dictionary<string, OsuDbBeatmapEntry> ScanSongsWithCache(string osuPath)
     {
@@ -342,7 +432,7 @@ public sealed class OsuLibrary
         string songsDir = ResolveSongsDirectory(osuPath);
         if (!Directory.Exists(songsDir)) return result;
 
-        string cachePath = Path.Combine(AppSettings.AppDataDirectory, "cache.json");
+        string cachePath = GetSongsCachePath(osuPath);
         var prevCache = new Dictionary<string, CachedMap>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -370,8 +460,7 @@ public sealed class OsuLibrary
                 }
                 else
                 {
-                    var map = BeatmapParser.ParseFile(osuFile);
-                    item = new CachedMap(osuFile, mtime, map.Md5Hash, map.Artist, map.Title, map.Version);
+                    item = ParseOsuHeaderOnly(osuFile, mtime);
                 }
                 newCache.Add(item);
 
@@ -379,7 +468,7 @@ public sealed class OsuLibrary
                 string folder = Path.GetDirectoryName(rel) ?? string.Empty;
                 string file = Path.GetFileName(rel);
                 result[item.Md5] = new OsuDbBeatmapEntry(
-                    item.Artist, item.Title, "", item.Version, "", item.Md5, file, folder, 0, 0, 0);
+                    item.Artist, item.Title, item.Creator, item.Version, item.AudioFilename, item.Md5, file, folder, item.Mode, 0, 0);
             }
             catch { }
         }
@@ -389,60 +478,75 @@ public sealed class OsuLibrary
             string? cacheDir = Path.GetDirectoryName(cachePath);
             if (!string.IsNullOrEmpty(cacheDir))
                 Directory.CreateDirectory(cacheDir);
-            File.WriteAllText(cachePath, JsonSerializer.Serialize(newCache));
+            string tmpPath = cachePath + ".tmp";
+            File.WriteAllText(tmpPath, JsonSerializer.Serialize(newCache));
+            File.Move(tmpPath, cachePath, overwrite: true);
         }
         catch { }
 
         return result;
     }
 
-    public static List<ReplayEntry> ListReplays(string osuPath, IReadOnlyDictionary<string, OsuDbBeatmapEntry> index)
+    public static List<ReplayEntry> ListReplays(string osuPath, IReadOnlyDictionary<string, OsuDbBeatmapEntry> index, bool scanAutosavedReplays = false)
     {
         var list = new List<ReplayEntry>();
         if (string.IsNullOrEmpty(osuPath)) return list;
-        string replaysDir = Path.Combine(osuPath, "Replays");
-        if (!Directory.Exists(replaysDir)) return list;
 
         string songsDir = ResolveSongsDirectory(osuPath);
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenMd5 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var file in Directory.EnumerateFiles(replaysDir, "*.osr"))
+        void ScanDirectory(string dir)
         {
-            try
+            if (!Directory.Exists(dir)) return;
+            foreach (var file in Directory.EnumerateFiles(dir, "*.osr"))
             {
-                var r = ReplayParser.ParseFile(file, parseFrames: false);
-                if (r.GameMode != 0) continue;
-
-                string title = Path.GetFileNameWithoutExtension(file);
-                string? mapPath = null;
-                double starRating = 0.0;
-                if (index.TryGetValue(r.BeatmapMd5, out var entry))
+                try
                 {
-                    title = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
-                    starRating = entry.GetStarRating(r.Mods);
-                    string candidate = Path.Combine(songsDir, entry.FolderName, entry.OsuFilename);
-                    if (File.Exists(candidate))
-                        mapPath = candidate;
-                }
+                    string full = Path.GetFullPath(file);
+                    if (!seenPaths.Add(full)) continue;
 
-                list.Add(new ReplayEntry(
-                    file,
-                    Path.GetFileName(file),
-                    r.PlayerName,
-                    r.BeatmapMd5,
-                    r.Mods,
-                    r.Count300,
-                    r.Count100,
-                    r.Count50,
-                    r.CountMiss,
-                    r.MaxCombo,
-                    r.Accuracy,
-                    r.Timestamp,
-                    title,
-                    mapPath,
-                    starRating));
+                    var r = ReplayParser.ParseFile(full, parseFrames: false);
+                    if (r.GameMode != 0) continue;
+                    if (!string.IsNullOrWhiteSpace(r.ReplayMd5) && !seenMd5.Add(r.ReplayMd5))
+                        continue;
+
+                    string title = Path.GetFileNameWithoutExtension(full);
+                    string? mapPath = null;
+                    double starRating = 0.0;
+                    if (index.TryGetValue(r.BeatmapMd5, out var entry))
+                    {
+                        title = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
+                        starRating = entry.GetStarRating(r.Mods);
+                        string candidate = Path.Combine(songsDir, entry.FolderName, entry.OsuFilename);
+                        if (File.Exists(candidate))
+                            mapPath = candidate;
+                    }
+
+                    list.Add(new ReplayEntry(
+                        full,
+                        Path.GetFileName(full),
+                        r.PlayerName,
+                        r.BeatmapMd5,
+                        r.Mods,
+                        r.Count300,
+                        r.Count100,
+                        r.Count50,
+                        r.CountMiss,
+                        r.MaxCombo,
+                        r.Accuracy,
+                        r.Timestamp,
+                        title,
+                        mapPath,
+                        starRating));
+                }
+                catch { }
             }
-            catch { }
         }
+
+        ScanDirectory(Path.Combine(osuPath, "Replays"));
+        if (scanAutosavedReplays)
+            ScanDirectory(Path.Combine(osuPath, "Data", "r"));
 
         list.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
         return list;

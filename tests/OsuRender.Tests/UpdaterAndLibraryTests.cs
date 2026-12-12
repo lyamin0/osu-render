@@ -37,6 +37,8 @@ public class UpdaterAndLibraryTests
     [InlineData("1.0.0.0", "v1.1.0", true)]
     [InlineData("1.1.0", "v1.1.1", true)]
     [InlineData("1.1.0", "v2.0.0-beta1", true)]
+    [InlineData("1.2.0-beta.1", "v1.2.0", true)]
+    [InlineData("1.2.0", "v1.2.0-beta.1", false)]
     [InlineData("1.1.0", "v1.1.0", false)]
     [InlineData("1.1.0.0", "v1.1.0", false)]
     [InlineData("1.2.0", "v1.1.0", false)]
@@ -58,7 +60,7 @@ public class UpdaterAndLibraryTests
               "assets": [
                 {
                   "name": "checksums.txt",
-                  "browser_download_url": "https://example.com/checksums.txt",
+                  "browser_download_url": "https://github.com/lyamin0/osu-render/releases/download/v1.2.0/checksums.txt",
                   "size": 128
                 },
                 {
@@ -77,7 +79,73 @@ public class UpdaterAndLibraryTests
         Assert.Equal("https://github.com/lyamin0/osu-render/releases/tag/v1.2.0", info.HtmlUrl);
         Assert.Equal("Bug fixes and improvements", info.ReleaseNotes);
         Assert.Equal("https://github.com/lyamin0/osu-render/releases/download/v1.2.0/OsuRender-Setup.exe", info.AssetDownloadUrl);
+        Assert.Equal("https://github.com/lyamin0/osu-render/releases/download/v1.2.0/checksums.txt", info.ChecksumDownloadUrl);
         Assert.Equal(52428800L, info.AssetSizeBytes);
+    }
+
+    [Fact]
+    public void ParseLatestReleaseJson_RejectsUntrustedMissingChecksumDraftAndPrerelease()
+    {
+        const string missingChecksum = """
+            {
+              "tag_name": "v1.2.0",
+              "html_url": "https://github.com/lyamin0/osu-render/releases/tag/v1.2.0",
+              "assets": [
+                {
+                  "name": "OsuRender-Setup.exe",
+                  "browser_download_url": "https://github.com/lyamin0/osu-render/releases/download/v1.2.0/OsuRender-Setup.exe",
+                  "size": 52428800
+                }
+              ]
+            }
+            """;
+        Assert.Null(AppUpdater.ParseLatestReleaseJson(missingChecksum, "1.1.0"));
+
+        const string untrustedHost = """
+            {
+              "tag_name": "v1.2.0",
+              "html_url": "https://github.com/lyamin0/osu-render/releases/tag/v1.2.0",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "browser_download_url": "https://github.com/lyamin0/osu-render/releases/download/v1.2.0/checksums.txt",
+                  "size": 128
+                },
+                {
+                  "name": "OsuRender-Setup.exe",
+                  "browser_download_url": "https://evil.example.com/OsuRender-Setup.exe",
+                  "size": 52428800
+                }
+              ]
+            }
+            """;
+        Assert.Null(AppUpdater.ParseLatestReleaseJson(untrustedHost, "1.1.0"));
+
+        const string prerelease = """
+            {
+              "tag_name": "v1.2.0-rc1",
+              "prerelease": true,
+              "html_url": "https://github.com/lyamin0/osu-render/releases/tag/v1.2.0-rc1",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "browser_download_url": "https://github.com/lyamin0/osu-render/releases/download/v1.2.0/checksums.txt",
+                  "size": 128
+                },
+                {
+                  "name": "OsuRender-Setup.exe",
+                  "browser_download_url": "https://github.com/lyamin0/osu-render/releases/download/v1.2.0/OsuRender-Setup.exe",
+                  "size": 52428800
+                }
+              ]
+            }
+            """;
+        Assert.Null(AppUpdater.ParseLatestReleaseJson(prerelease, "1.1.0"));
+
+        const string checksumContent = "a3f5c0123456789abcdef0123456789abcdef0123456789abcdef0123456789b  OsuRender-Setup.exe\n";
+        Assert.Equal(
+            "a3f5c0123456789abcdef0123456789abcdef0123456789abcdef0123456789b",
+            AppUpdater.ParseSha256FromChecksums(checksumContent, "OsuRender-Setup.exe"));
     }
 
     [Fact]

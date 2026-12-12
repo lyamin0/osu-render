@@ -54,7 +54,8 @@ public sealed class SpriteBatch : IDisposable
         uniform sampler2D uTex;
         out vec4 FragColor;
         void main() {
-            FragColor = texture(uTex, vUv) * vColor;
+            vec4 t = texture(uTex, vUv);
+            FragColor = vec4(t.rgb * vColor.rgb * vColor.a, t.a * vColor.a);
         }
         """;
 
@@ -71,7 +72,7 @@ public sealed class SpriteBatch : IDisposable
         _gl.BindVertexArray(_vao);
 
         _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _vbo);
-        _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(MaxVertices * sizeof(Vertex)), null, BufferUsageARB.DynamicDraw);
+        _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(MaxVertices * sizeof(Vertex)), null, BufferUsageARB.StreamDraw);
 
         uint[] indices = new uint[MaxIndices];
         for (uint i = 0; i < MaxQuads; i++)
@@ -108,7 +109,7 @@ public sealed class SpriteBatch : IDisposable
         _currentAdditive = false;
     }
 
-    public void Draw(GlTexture tex, Vector2 center, Vector2 size, Vector4 color, float rotationRad = 0f, bool additive = false)
+    public void Draw(GlTexture tex, Vector2 center, Vector2 size, Vector4 color, float rotationRad = 0f, bool additive = false, bool flipX = false, bool flipY = false)
     {
         if (color.W <= 0.001f || size.X <= 0f || size.Y <= 0f) return;
 
@@ -139,11 +140,16 @@ public sealed class SpriteBatch : IDisposable
             p3 = center + Rotate(-hw, hh, c, s);
         }
 
+        float u0 = flipX ? 1f : 0f;
+        float u1 = flipX ? 0f : 1f;
+        float v0 = flipY ? 1f : 0f;
+        float v1 = flipY ? 0f : 1f;
+
         int v = _quadCount * 4;
-        _vertices[v] = new Vertex { Pos = p0, Uv = new Vector2(0, 0), Color = color };
-        _vertices[v + 1] = new Vertex { Pos = p1, Uv = new Vector2(1, 0), Color = color };
-        _vertices[v + 2] = new Vertex { Pos = p2, Uv = new Vector2(1, 1), Color = color };
-        _vertices[v + 3] = new Vertex { Pos = p3, Uv = new Vector2(0, 1), Color = color };
+        _vertices[v] = new Vertex { Pos = p0, Uv = new Vector2(u0, v0), Color = color };
+        _vertices[v + 1] = new Vertex { Pos = p1, Uv = new Vector2(u1, v0), Color = color };
+        _vertices[v + 2] = new Vertex { Pos = p2, Uv = new Vector2(u1, v1), Color = color };
+        _vertices[v + 3] = new Vertex { Pos = p3, Uv = new Vector2(u0, v1), Color = color };
         _quadCount++;
     }
 
@@ -178,7 +184,7 @@ public sealed class SpriteBatch : IDisposable
 
         _gl.Disable(EnableCap.DepthTest);
         _gl.Enable(EnableCap.Blend);
-        _gl.BlendFunc(BlendingFactor.SrcAlpha, _currentAdditive ? BlendingFactor.One : BlendingFactor.OneMinusSrcAlpha);
+        _gl.BlendFunc(BlendingFactor.One, _currentAdditive ? BlendingFactor.One : BlendingFactor.OneMinusSrcAlpha);
 
         _shader.Use();
         _shader.SetMatrix4("uProj", _projection);
@@ -191,7 +197,8 @@ public sealed class SpriteBatch : IDisposable
         _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _vbo);
         fixed (Vertex* pVerts = _vertices)
         {
-            _gl.BufferSubData(BufferTargetARB.ArrayBuffer, 0, (nuint)(_quadCount * 4 * sizeof(Vertex)), pVerts);
+            // Orphan VBO each flush to avoid GPU pipeline stalls on synchronized subdata writes
+            _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(_quadCount * 4 * sizeof(Vertex)), pVerts, BufferUsageARB.StreamDraw);
         }
         _gl.DrawElements(PrimitiveType.Triangles, (uint)(_quadCount * 6), DrawElementsType.UnsignedInt, null);
         _gl.BindVertexArray(0);

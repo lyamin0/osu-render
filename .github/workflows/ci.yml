@@ -23,7 +23,13 @@ jobs:
       - name: Build solution
         run: dotnet build OsuRender.sln -c Release
 
+      - name: Check vulnerable NuGet packages
+        run: dotnet list OsuRender.sln package --vulnerable
+
       - name: Run unit tests
         env:
           OSU_PATH: ""
         run: dotnet test OsuRender.sln -c Release --no-build --verbosity normal
+
+      - name: Verify ReadyToRun publish
+        run: dotnet publish src/OsuRender.App/OsuRender.App.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -p:DebugType=none -o publish/ci-check

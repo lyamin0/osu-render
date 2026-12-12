@@ -20,7 +20,7 @@ public class PpTests
         Environment.GetEnvironmentVariable("OSU_PATH") ?? @"A:\osu!";
 
     [Fact]
-    public void DifficultyAndPp_MatchesRosuOracle_AcrossMapsAndMods()
+    public async Task DifficultyAndPp_MatchesRosuOracle_AcrossMapsAndMods()
     {
         string osuPath = GetOsuPath();
         if (!Directory.Exists(osuPath)) return;
@@ -88,9 +88,12 @@ public class PpTests
                 psi.ArgumentList.Add(cMiss.ToString());
                 psi.ArgumentList.Add(combo.ToString());
                 using var proc = Process.Start(psi)!;
-                string stdout = proc.StandardOutput.ReadToEnd();
-                proc.WaitForExit();
-                Assert.Equal(0, proc.ExitCode);
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                var stderrTask = proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                string stdout = await stdoutTask;
+                string stderr = await stderrTask;
+                Assert.True(proc.ExitCode == 0, stderr);
 
                 using var doc = JsonDocument.Parse(stdout);
                 double rosuStars = doc.RootElement.GetProperty("stars").GetDouble();
@@ -109,8 +112,8 @@ public class PpTests
 
         _output.WriteLine($"Checked {totalChecks} map/mod pairs: max SR err={maxStarErrPct:0.00}%, max PP err={maxPpErrPct:0.00}%");
         Assert.True(totalChecks >= 10);
-        Assert.True(maxStarErrPct <= 3.0, $"Star rating error {maxStarErrPct:0.00}% > 3%");
-        Assert.True(maxPpErrPct <= 3.0, $"PP error {maxPpErrPct:0.00}% > 3%");
+        Assert.True(maxStarErrPct <= 0.1, $"Star rating error {maxStarErrPct:0.00}% > 0.1%");
+        Assert.True(maxPpErrPct <= 0.1, $"PP error {maxPpErrPct:0.00}% > 0.1%");
     }
 
     [Fact]

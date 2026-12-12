@@ -44,7 +44,7 @@ public static class Stacking
                     if (objectI.Time - endTime > stackThreshold)
                         break;
 
-                    var endPos = objectN is Slider s ? s.Path.PositionAt(1.0) : objectN.Position;
+                    var endPos = objectN is Slider s ? s.EndPosition : objectN.Position;
                     if (objectN is Slider && Vector2.Distance(endPos, objectI.Position) < StackDistance)
                     {
                         int offset = objectI.StackHeight - objectN.StackHeight + 1;
@@ -74,7 +74,7 @@ public static class Stacking
                     if (objectI.Time - objectN.Time > stackThreshold)
                         break;
 
-                    var objectNEndPos = objectN is Slider s ? s.Path.PositionAt(1.0) : objectN.Position;
+                    var objectNEndPos = objectN is Slider s ? s.EndPosition : objectN.Position;
                     if (Vector2.Distance(objectNEndPos, objectI.Position) < StackDistance)
                     {
                         objectN.StackHeight = objectI.StackHeight + 1;
@@ -90,6 +90,8 @@ public static class Stacking
         for (int i = 0; i < objects.Count; i++)
         {
             var curr = objects[i];
+            if (curr is Spinner)
+                continue;
             if (curr.StackHeight != 0 && curr is not Slider)
                 continue;
 
@@ -102,7 +104,9 @@ public static class Stacking
                     break;
 
                 var objJ = objects[j];
-                var endPos = curr is Slider s ? s.Path.PositionAt(1.0) : curr.Position;
+                if (objJ is Spinner)
+                    continue;
+                var endPos = curr is Slider s ? s.EndPosition : curr.Position;
 
                 if (Vector2.Distance(objJ.Position, curr.Position) < StackDistance)
                 {

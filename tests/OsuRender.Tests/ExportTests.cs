@@ -28,7 +28,7 @@ public class ExportTests
         Environment.GetEnvironmentVariable("OSU_PATH") ?? @"A:\osu!";
 
     [Fact]
-    public void Export15Seconds_1080p60And720p120_ProducesValidMp4FasterThanRealtime()
+    public async Task Export15Seconds_1080p60And720p120_ProducesValidMp4FasterThanRealtime()
     {
         string osuPath = GetOsuPath();
         if (!Directory.Exists(osuPath)) return;
@@ -97,8 +97,8 @@ public class ExportTests
             _output.WriteLine($"1080p60 ({codec1080}): {fps1080:0.1} render fps");
             _output.WriteLine($"720p120 ({codec720}): {fps720:0.1} render fps");
 
-            VerifyWithFfprobe(out1080, 1920, 1080, "60/1", 15.0);
-            VerifyWithFfprobe(out720, 1280, 720, "120/1", 15.0);
+            await VerifyWithFfprobeAsync(out1080, 1920, 1080, "60/1", 15.0);
+            await VerifyWithFfprobeAsync(out720, 1280, 720, "120/1", 15.0);
 
             Assert.True(fps1080 >= 60.0, $"1080p60 too slow: {fps1080:0.1} fps");
         }
@@ -109,7 +109,7 @@ public class ExportTests
         }
     }
 
-    private void VerifyWithFfprobe(string file, int expW, int expH, string expRate, double expDurationSec)
+    private async Task VerifyWithFfprobeAsync(string file, int expW, int expH, string expRate, double expDurationSec)
     {
         var psi = new ProcessStartInfo(FfmpegHelper.FindFfprobe())
         {
@@ -127,9 +127,12 @@ public class ExportTests
         psi.ArgumentList.Add(file);
 
         using var proc = Process.Start(psi)!;
-        string json = proc.StandardOutput.ReadToEnd();
-        proc.WaitForExit();
-        Assert.Equal(0, proc.ExitCode);
+        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var errTask = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        string json = await outTask;
+        string err = await errTask;
+        Assert.True(proc.ExitCode == 0, err);
 
         using var doc = JsonDocument.Parse(json);
         var streams = doc.RootElement.GetProperty("streams");
@@ -154,7 +157,7 @@ public class ExportTests
     }
 
     [Fact]
-    public void ExportVisualSample_20s1080p60_ExtractsInspectableFrames()
+    public async Task ExportVisualSample_20s1080p60_ExtractsInspectableFrames()
     {
         string osuPath = GetOsuPath();
         if (!Directory.Exists(osuPath)) return;
@@ -178,8 +181,9 @@ public class ExportTests
         var settings = new AppSettings { BackgroundDim = 0.75f };
 
         string outMp4 = Path.Combine(Path.GetTempPath(), $"osurender_visual_{Guid.NewGuid():N}.mp4");
-        string artifactDir = Environment.GetEnvironmentVariable("OSURENDER_VISUAL_DIR")
-                             ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "testdata"));
+        string? envVisualDir = Environment.GetEnvironmentVariable("OSURENDER_VISUAL_DIR");
+        bool ownsArtifactDir = string.IsNullOrEmpty(envVisualDir);
+        string artifactDir = envVisualDir ?? Path.Combine(Path.GetTempPath(), $"osurender_frames_{Guid.NewGuid():N}");
 
         try
         {
@@ -232,14 +236,20 @@ public class ExportTests
                 psi.ArgumentList.Add("1");
                 psi.ArgumentList.Add(framePath);
                 using var proc = Process.Start(psi)!;
-                proc.WaitForExit();
-                Assert.Equal(0, proc.ExitCode);
+                var outTask = proc.StandardOutput.ReadToEndAsync();
+                var errTask = proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                _ = await outTask;
+                string err = await errTask;
+                Assert.True(proc.ExitCode == 0, err);
                 Assert.True(File.Exists(framePath));
             }
         }
         finally
         {
             if (File.Exists(outMp4)) File.Delete(outMp4);
+            if (ownsArtifactDir && Directory.Exists(artifactDir))
+                Directory.Delete(artifactDir, recursive: true);
         }
     }
 }

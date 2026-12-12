@@ -38,18 +38,25 @@ public sealed record OsuDbBeatmapEntry(
 
 public static class OsuDbReader
 {
+    private const int MaxBeatmapCount = 2_000_000;
+    private const int MaxDictEntries = 100_000;
+    private const int MaxStringBytes = 16 * 1024 * 1024;
+
     public static Dictionary<string, OsuDbBeatmapEntry> ReadBeatmapIndex(string osuDbPath)
     {
         var result = new Dictionary<string, OsuDbBeatmapEntry>(StringComparer.OrdinalIgnoreCase);
         using var fs = File.OpenRead(osuDbPath);
-        using var br = new BinaryReader(fs, Encoding.UTF8);
+        using var bs = new BufferedStream(fs, 65536);
+        using var br = new BinaryReader(bs, Encoding.UTF8);
 
         int version = br.ReadInt32();
         br.ReadInt32(); // FolderCount
         br.ReadBoolean(); // AccountUnlocked
         br.ReadInt64(); // AccountUnlockDate
-        ReplayParser.ReadOsuString(br); // PlayerName
+        SkipOsuString(br, bs); // PlayerName
         int beatmapCount = br.ReadInt32();
+        if (beatmapCount < 0 || beatmapCount > MaxBeatmapCount)
+            throw new InvalidDataException($"Invalid osu!.db beatmap count: {beatmapCount}");
 
         for (int i = 0; i < beatmapCount; i++)
         {
@@ -57,9 +64,9 @@ public static class OsuDbReader
                 br.ReadInt32(); // Entry size in bytes
 
             string artist = ReplayParser.ReadOsuString(br);
-            string artistUnicode = ReplayParser.ReadOsuString(br);
+            SkipOsuString(br, bs); // artistUnicode
             string title = ReplayParser.ReadOsuString(br);
-            string titleUnicode = ReplayParser.ReadOsuString(br);
+            SkipOsuString(br, bs); // titleUnicode
             string creator = ReplayParser.ReadOsuString(br);
             string difficulty = ReplayParser.ReadOsuString(br);
             string audioFilename = ReplayParser.ReadOsuString(br);
@@ -92,9 +99,9 @@ public static class OsuDbReader
             if (version >= 20140609)
             {
                 // 4 star rating dictionaries (std, taiko, ctb, mania)
-                stdStars = ReadStarRatingDict(br, version);
+                stdStars = ReadStarRatingDict(br);
                 for (int m = 1; m < 4; m++)
-                    SkipStarRatingDict(br, version);
+                    SkipStarRatingDict(br);
             }
 
             br.ReadInt32(); // DrainTime
@@ -102,7 +109,10 @@ public static class OsuDbReader
             br.ReadInt32(); // AudioPreviewTime
 
             int timingPointsCount = br.ReadInt32();
-            fs.Position += timingPointsCount * 17L; // double(8) + double(8) + bool(1)
+            long tpBytes = (long)timingPointsCount * 17L; // double(8) + double(8) + bool(1)
+            if (timingPointsCount < 0 || tpBytes > bs.Length - bs.Position)
+                throw new InvalidDataException($"Invalid timing points count in osu!.db: {timingPointsCount}");
+            bs.Position += tpBytes;
 
             int beatmapId = br.ReadInt32();
             int beatmapSetId = br.ReadInt32();
@@ -114,10 +124,10 @@ public static class OsuDbReader
             br.ReadInt16(); // LocalOffset
             br.ReadSingle(); // StackLeniency
             byte mode = br.ReadByte();
-            ReplayParser.ReadOsuString(br); // SongSource
-            ReplayParser.ReadOsuString(br); // SongTags
+            SkipOsuString(br, bs); // SongSource
+            SkipOsuString(br, bs); // SongTags
             br.ReadInt16(); // OnlineOffset
-            ReplayParser.ReadOsuString(br); // TitleFont
+            SkipOsuString(br, bs); // TitleFont
             br.ReadBoolean(); // Unplayed
             br.ReadInt64(); // LastPlayed
             br.ReadBoolean(); // IsOsz2
@@ -146,36 +156,62 @@ public static class OsuDbReader
         return result;
     }
 
-    private static Dictionary<int, double>? ReadStarRatingDict(BinaryReader br, int version)
+    private static void SkipOsuString(BinaryReader br, Stream stream)
+    {
+        byte marker = br.ReadByte();
+        if (marker == 0x00) return;
+        if (marker != 0x0B)
+            throw new InvalidDataException($"Unexpected osu! string marker 0x{marker:X2}");
+
+        int byteCount = ReplayParser.ReadUleb128(br);
+        if (byteCount < 0 || byteCount > MaxStringBytes || byteCount > stream.Length - stream.Position)
+            throw new InvalidDataException($"Invalid osu! string byte length in osu!.db: {byteCount}");
+        if (byteCount > 0)
+            stream.Position += byteCount;
+    }
+
+    private static Dictionary<int, double>? ReadStarRatingDict(BinaryReader br)
     {
         int count = br.ReadInt32();
-        if (count <= 0) return null;
+        if (count == 0) return null;
+        if (count < 0 || count > MaxDictEntries)
+            throw new InvalidDataException($"Invalid star rating dictionary count in osu!.db: {count}");
+
         var dict = new Dictionary<int, double>(count);
         for (int i = 0; i < count; i++)
         {
             br.ReadByte(); // 0x08 (int key marker)
             int modsKey = br.ReadInt32();
             byte valMarker = br.ReadByte();
-            double sr = (version >= 20250107 || valMarker == 0x0C)
-                ? br.ReadSingle()
-                : br.ReadDouble();
+            double sr = valMarker switch
+            {
+                0x0C => br.ReadSingle(),
+                0x0D => br.ReadDouble(),
+                _ => throw new InvalidDataException($"Unexpected star rating marker 0x{valMarker:X2} in osu!.db")
+            };
             dict[modsKey] = sr;
         }
         return dict;
     }
 
-    private static void SkipStarRatingDict(BinaryReader br, int version)
+    private static void SkipStarRatingDict(BinaryReader br)
     {
         int count = br.ReadInt32();
+        if (count == 0) return;
+        if (count < 0 || count > MaxDictEntries)
+            throw new InvalidDataException($"Invalid star rating dictionary count in osu!.db: {count}");
+
         for (int i = 0; i < count; i++)
         {
             br.ReadByte(); // 0x08 (int key marker)
             br.ReadInt32(); // mods bitmask
             byte valMarker = br.ReadByte();
-            if (version >= 20250107 || valMarker == 0x0C) // float in newer versions (0x0C = single, 0x0D = double)
+            if (valMarker == 0x0C)
                 br.ReadSingle();
-            else
+            else if (valMarker == 0x0D)
                 br.ReadDouble();
+            else
+                throw new InvalidDataException($"Unexpected star rating marker 0x{valMarker:X2} in osu!.db");
         }
     }
 }

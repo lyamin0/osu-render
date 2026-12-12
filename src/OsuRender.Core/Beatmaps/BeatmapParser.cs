@@ -30,13 +30,16 @@ public static class BeatmapParser
 
     public static List<Beatmap> ExtractAndParseOsz(string oszPath, string extractRoot)
     {
-        byte[] bytes = File.ReadAllBytes(oszPath);
-        string hash = Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
-        string destDir = Path.Combine(extractRoot, hash);
-        if (!Directory.Exists(destDir) || Directory.GetFiles(destDir, "*.osu").Length == 0)
+        string hash;
+        using (var fs = File.OpenRead(oszPath))
         {
-            Directory.CreateDirectory(destDir);
-            ZipFile.ExtractToDirectory(oszPath, destDir, overwriteFiles: true);
+            hash = Convert.ToHexString(MD5.HashData(fs)).ToLowerInvariant();
+        }
+
+        string destDir = Path.Combine(extractRoot, hash);
+        if (!Directory.Exists(destDir) || Directory.GetFiles(destDir, "*.osu", SearchOption.AllDirectories).Length == 0)
+        {
+            ExtractZipSafely(oszPath, destDir);
         }
 
         var result = new List<Beatmap>();
@@ -54,9 +57,55 @@ public static class BeatmapParser
         return result;
     }
 
+    private static void ExtractZipSafely(string zipPath, string destDir)
+    {
+        const int MaxEntries = 512;
+        const long MaxTotalBytes = 512L * 1024 * 1024;
+
+        Directory.CreateDirectory(destDir);
+        string destFull = Path.GetFullPath(destDir);
+        if (!destFull.EndsWith(Path.DirectorySeparatorChar))
+            destFull += Path.DirectorySeparatorChar;
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        if (archive.Entries.Count > MaxEntries)
+            throw new InvalidDataException($"Archive contains too many entries ({archive.Entries.Count} > {MaxEntries}).");
+
+        long totalUncompressed = 0;
+        byte[] buffer = new byte[81920];
+        foreach (var entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name))
+                continue; // Directory entry
+
+            string targetPath = Path.GetFullPath(Path.Combine(destFull, entry.FullName));
+            if (!targetPath.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Blocked unsafe zip entry path: {entry.FullName}");
+
+            string? parent = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+
+            using var src = entry.Open();
+            using var dst = File.Create(targetPath);
+            int read;
+            while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                totalUncompressed += read;
+                if (totalUncompressed > MaxTotalBytes)
+                    throw new InvalidDataException($"Archive exceeds maximum uncompressed size limit ({MaxTotalBytes} bytes).");
+                dst.Write(buffer, 0, read);
+            }
+        }
+    }
+
     public static Beatmap ParseString(string content)
     {
+        if (content.Length > 0 && content[0] == '\uFEFF')
+            content = content[1..];
+
         var map = new Beatmap();
+        var numberedComboColours = new List<(int Number, int Order, RgbColor Color)>();
         string section = string.Empty;
         bool hasApproachRate = false;
 
@@ -64,7 +113,7 @@ public static class BeatmapParser
         string? rawLine;
         while ((rawLine = reader.ReadLine()) != null)
         {
-            string line = rawLine.Trim();
+            string line = rawLine.Trim().TrimStart('\uFEFF');
             if (line.Length == 0) continue;
 
             // Format version header
@@ -147,7 +196,7 @@ public static class BeatmapParser
                     break;
 
                 case "Colours":
-                    ParseColourLine(line, map);
+                    ParseColourLine(line, numberedComboColours);
                     break;
 
                 case "HitObjects":
@@ -159,6 +208,17 @@ public static class BeatmapParser
         if (!hasApproachRate)
             map.ApproachRate = map.OverallDifficulty;
 
+        if (numberedComboColours.Count > 0)
+        {
+            numberedComboColours.Sort((a, b) =>
+            {
+                int cmp = a.Number.CompareTo(b.Number);
+                return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+            });
+            foreach (var c in numberedComboColours)
+                map.ComboColours.Add(c.Color);
+        }
+
         if (map.ComboColours.Count == 0)
             map.ComboColours.AddRange(DefaultComboColours);
 
@@ -168,23 +228,40 @@ public static class BeatmapParser
 
     private static void PostProcess(Beatmap map)
     {
-        map.TimingPoints.Sort((a, b) =>
+        if (map.TimingPoints.Count > 1)
         {
-            int cmp = a.Time.CompareTo(b.Time);
-            if (cmp != 0) return cmp;
-            // Uninherited (red) lines come before inherited (green) lines at the same timestamp
-            return b.Uninherited.CompareTo(a.Uninherited);
-        });
+            var sortedTps = map.TimingPoints
+                .Select((tp, idx) => (tp, idx))
+                .OrderBy(x => x.tp.Time)
+                .ThenByDescending(x => x.tp.Uninherited)
+                .ThenBy(x => x.idx)
+                .Select(x => x.tp)
+                .ToList();
+            map.TimingPoints.Clear();
+            map.TimingPoints.AddRange(sortedTps);
+        }
 
-        map.HitObjects.Sort((a, b) => a.Time.CompareTo(b.Time));
+        if (map.HitObjects.Count > 1)
+        {
+            var sortedObjs = map.HitObjects
+                .Select((o, idx) => (o, idx))
+                .OrderBy(x => x.o.Time)
+                .ThenBy(x => x.idx)
+                .Select(x => x.o)
+                .ToList();
+            map.HitObjects.Clear();
+            map.HitObjects.AddRange(sortedObjs);
+        }
 
         TimingPoint? currentUninherited = map.TimingPoints.FirstOrDefault(tp => tp.Uninherited);
-        TimingPoint? currentAny = map.TimingPoints.FirstOrDefault();
+        // Before the first inherited green line at or before object time, SV must default to 1.0
+        TimingPoint? currentAny = currentUninherited;
         int tpIndex = 0;
 
         int comboNum = 1;
         int colourIndex = 0;
         bool firstObject = true;
+        bool forceNewComboAfterSpinner = false;
 
         foreach (var obj in map.HitObjects)
         {
@@ -200,10 +277,12 @@ public static class BeatmapParser
             obj.TimingPoint = currentAny;
             obj.UninheritedTimingPoint = currentUninherited;
 
-            if (firstObject || obj.NewCombo || obj is Spinner)
+            if (firstObject || obj.NewCombo || obj is Spinner || forceNewComboAfterSpinner)
             {
                 if (!firstObject && obj is not Spinner)
                 {
+                    if (forceNewComboAfterSpinner)
+                        obj.NewCombo = true;
                     colourIndex = (colourIndex + 1 + obj.ComboOffset) % map.ComboColours.Count;
                 }
                 else if (firstObject)
@@ -212,6 +291,7 @@ public static class BeatmapParser
                 }
                 comboNum = 1;
                 firstObject = false;
+                forceNewComboAfterSpinner = obj is Spinner;
             }
             else
             {
@@ -230,9 +310,9 @@ public static class BeatmapParser
 
     private static void ComputeSliderMetrics(Slider slider, Beatmap map, TimingPoint? uninherited, TimingPoint? active)
     {
-        double beatLength = uninherited?.BeatLength ?? 500.0;
+        double beatLength = (uninherited?.BeatLength is > 0 and var bl && double.IsFinite(bl)) ? bl : 500.0;
         double sv = active?.SliderVelocity ?? 1.0;
-        double scoringDistance = 100.0 * map.SliderMultiplier * sv;
+        double scoringDistance = 100.0 * (map.SliderMultiplier > 0 ? map.SliderMultiplier : 1.4) * sv;
         double velocity = scoringDistance / beatLength; // osu!pixels per ms
 
         slider.Path.Calculate(slider.CurveType, slider.ControlPoints, slider.PixelLength);
@@ -242,10 +322,12 @@ public static class BeatmapParser
         // Compute ticks (matching osu!stable / lazer rules)
         slider.Ticks.Clear();
         double tickRate = map.SliderTickRate > 0 ? map.SliderTickRate : 1.0;
-        double tickIntervalMs = beatLength / tickRate;
+        double tickIntervalMs = map.FormatVersion < 8
+            ? (beatLength / tickRate) / sv
+            : beatLength / tickRate;
         if (tickIntervalMs <= 1.0 || spanDuration <= 0) return;
 
-        // osu!stable places ticks every (beatLength / tickRate) ms, stopping at least 10 ms before span end
+        // osu!stable places ticks every tickIntervalMs, stopping at least 10 ms before span end
         const double minDistanceFromEndMs = 10.0;
 
         for (int span = 0; span < slider.Repeats; span++)
@@ -253,10 +335,14 @@ public static class BeatmapParser
             double spanStartTime = slider.Time + span * spanDuration;
             bool reversed = (span & 1) == 1;
 
-            // Collect tick offsets within this span
+            // Collect tick offsets within this span using k * tickIntervalMs to prevent cumulative FP drift
             var spanOffsets = new List<double>();
-            for (double t = tickIntervalMs; t < spanDuration - minDistanceFromEndMs; t += tickIntervalMs)
+            for (int k = 1; ; k++)
+            {
+                double t = k * tickIntervalMs;
+                if (t >= spanDuration - minDistanceFromEndMs) break;
                 spanOffsets.Add(t);
+            }
 
             if (reversed)
                 spanOffsets.Reverse();
@@ -292,16 +378,19 @@ public static class BeatmapParser
         var parts = SplitCsvRespectingQuotes(line);
         if (parts.Count < 3) return;
 
-        if ((parts[0] == "0" && parts[1] == "0") ||
-            parts[0].Equals("Background", StringComparison.OrdinalIgnoreCase))
+        string p0 = parts[0].Trim();
+        string p1 = parts[1].Trim();
+
+        if ((p0 == "0" && p1 == "0") ||
+            p0.Equals("Background", StringComparison.OrdinalIgnoreCase))
         {
             string filename = parts[2].Trim().Trim('"');
             if (!string.IsNullOrEmpty(filename) && string.IsNullOrEmpty(map.BackgroundFilename))
                 map.BackgroundFilename = filename;
         }
-        else if (parts[0] == "2" || parts[0].Equals("Break", StringComparison.OrdinalIgnoreCase))
+        else if (p0 == "2" || p0.Equals("Break", StringComparison.OrdinalIgnoreCase))
         {
-            double start = ParseDouble(parts[1]);
+            double start = ParseDouble(p1);
             double end = ParseDouble(parts[2]);
             if (end > start)
                 map.BreakPeriods.Add(new BreakPeriod(start, end));
@@ -335,18 +424,19 @@ public static class BeatmapParser
         });
     }
 
-    private static void ParseColourLine(string line, Beatmap map)
+    private static void ParseColourLine(string line, List<(int Number, int Order, RgbColor Color)> list)
     {
         int idx = line.IndexOf(':');
         if (idx <= 0) return;
         string key = line[..idx].Trim();
         if (!key.StartsWith("Combo", StringComparison.OrdinalIgnoreCase)) return;
+        int num = int.TryParse(key["Combo".Length..].Trim(), out int n) ? n : int.MaxValue;
         var rgb = line[(idx + 1)..].Trim().Split(',');
         if (rgb.Length < 3) return;
         byte r = (byte)Math.Clamp(ParseInt(rgb[0]), 0, 255);
         byte g = (byte)Math.Clamp(ParseInt(rgb[1]), 0, 255);
         byte b = (byte)Math.Clamp(ParseInt(rgb[2]), 0, 255);
-        map.ComboColours.Add(new RgbColor(r, g, b));
+        list.Add((num, list.Count, new RgbColor(r, g, b)));
     }
 
     private static void ParseHitObjectLine(string line, Beatmap map)

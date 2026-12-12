@@ -18,7 +18,8 @@ public static class OsuPerformanceCalculator
         int countMeh,
         int countMiss,
         int scoreMaxCombo,
-        int? legacyTotalScore = null)
+        long? legacyTotalScore = null,
+        BeatmapDifficulty? precomputedDiff = null)
     {
         int totalHits = countGreat + countOk + countMeh + countMiss;
         int totalSuccessfulHits = countGreat + countOk + countMeh;
@@ -30,12 +31,12 @@ public static class OsuPerformanceCalculator
 
         scoreMaxCombo = Math.Clamp(scoreMaxCombo, 0, attrs.MaxCombo);
 
-        var diff = DifficultyMods.CalculateDifficulty(map, mods);
+        var diff = precomputedDiff ?? DifficultyMods.CalculateDifficulty(map, mods);
         double clockRate = diff.ClockRate;
 
-        double greatHitWindow = (79.5 - 6.0 * diff.OD) / clockRate;
-        double okHitWindow = (139.5 - 8.0 * diff.OD) / clockRate;
-        double mehHitWindow = (199.5 - 10.0 * diff.OD) / clockRate;
+        double greatHitWindow = (Math.Floor(80.0 - 6.0 * diff.OD) - 0.5) / clockRate;
+        double okHitWindow = (Math.Floor(140.0 - 8.0 * diff.OD) - 0.5) / clockRate;
+        double mehHitWindow = (Math.Floor(200.0 - 10.0 * diff.OD) - 0.5) / clockRate;
 
         double approachRate = OsuDifficultyCalculator.CalculateRateAdjustedApproachRate(diff.AR, clockRate);
         double overallDifficulty = OsuDifficultyCalculator.CalculateRateAdjustedOverallDifficulty(diff.OD, clockRate);
@@ -77,14 +78,14 @@ public static class OsuPerformanceCalculator
             greatHitWindow, okHitWindow, mehHitWindow);
 
         double aimValue = ComputeAimValue(
-            attrs, mods, accuracy, scoreMaxCombo, totalHits, totalImperfectHits, countOk, effectiveMissCount);
+            attrs, mods, accuracy, scoreMaxCombo, totalHits, totalImperfectHits, countOk, countMeh, usingClassicSliderAccuracy, effectiveMissCount);
 
         double speedValue = ComputeSpeedValue(
             attrs, mods, accuracy, scoreMaxCombo, totalHits, totalImperfectHits,
-            countGreat, countOk, countMeh, effectiveMissCount, speedDeviation, overallDifficulty);
+            countGreat, countOk, countMeh, usingClassicSliderAccuracy, effectiveMissCount, speedDeviation, overallDifficulty);
 
         double accuracyValue = ComputeAccuracyValue(
-            attrs, mods, totalHits, countGreat, countOk, countMeh, overallDifficulty, approachRate);
+            attrs, mods, totalHits, countGreat, countOk, countMeh, overallDifficulty, approachRate, usingClassicSliderAccuracy);
 
         double flashlightValue = ComputeFlashlightValue(
             attrs, mods, accuracy, scoreMaxCombo, totalHits, effectiveMissCount);
@@ -114,6 +115,8 @@ public static class OsuPerformanceCalculator
         int totalHits,
         int totalImperfectHits,
         int countOk,
+        int countMeh,
+        bool usingClassicSliderAccuracy,
         double effectiveMissCount)
     {
         if (mods.HasFlag(Mods.Relax2)) return 0.0;
@@ -133,7 +136,7 @@ public static class OsuPerformanceCalculator
 
         if (effectiveMissCount > 0)
         {
-            double estSliderBreaks = CalculateEstimatedSliderBreaks(attrs.AimTopWeightedSliderFactor, attrs, scoreMaxCombo, countOk, effectiveMissCount);
+            double estSliderBreaks = CalculateEstimatedSliderBreaks(attrs.AimTopWeightedSliderFactor, attrs, scoreMaxCombo, countOk, countMeh, usingClassicSliderAccuracy, effectiveMissCount);
             double relevantMiss = Math.Min(effectiveMissCount + estSliderBreaks, totalImperfectHits);
             aimValue *= CalculateMissPenalty(relevantMiss, attrs.AimDifficultStrainCount);
         }
@@ -152,6 +155,7 @@ public static class OsuPerformanceCalculator
         int countGreat,
         int countOk,
         int countMeh,
+        bool usingClassicSliderAccuracy,
         double effectiveMissCount,
         double? speedDeviation,
         double overallDifficulty)
@@ -165,7 +169,7 @@ public static class OsuPerformanceCalculator
 
         if (effectiveMissCount > 0)
         {
-            double estSliderBreaks = CalculateEstimatedSliderBreaks(attrs.SpeedTopWeightedSliderFactor, attrs, scoreMaxCombo, countOk, effectiveMissCount);
+            double estSliderBreaks = CalculateEstimatedSliderBreaks(attrs.SpeedTopWeightedSliderFactor, attrs, scoreMaxCombo, countOk, countMeh, usingClassicSliderAccuracy, effectiveMissCount);
             double relevantMiss = Math.Min(effectiveMissCount + estSliderBreaks, totalImperfectHits);
             speedValue *= CalculateMissPenalty(relevantMiss, attrs.SpeedDifficultStrainCount);
         }
@@ -181,7 +185,7 @@ public static class OsuPerformanceCalculator
             ? 0
             : (relevantCountGreat * 6.0 + relevantCountOk * 2.0 + relevantCountMeh) / (attrs.SpeedNoteCount * 6.0);
 
-        speedValue *= Math.Pow((accuracy + relevantAccuracy) / 2.0, (14.5 - overallDifficulty) / 2.0);
+        speedValue *= Math.Pow((accuracy + relevantAccuracy) / 2.0, (14.5 - Math.Max(overallDifficulty, 8.0)) / 2.0);
         return speedValue;
     }
 
@@ -193,13 +197,14 @@ public static class OsuPerformanceCalculator
         int countOk,
         int countMeh,
         double overallDifficulty,
-        double approachRate)
+        double approachRate,
+        bool usingClassicSliderAccuracy)
     {
         if (mods.HasFlag(Mods.Relax)) return 0.0;
 
-        int amountWithAcc = attrs.HitCircleCount;
-        if (mods.HasFlag(Mods.ScoreV2))
-            amountWithAcc += attrs.SliderCount;
+        int amountWithAcc = usingClassicSliderAccuracy
+            ? attrs.HitCircleCount
+            : totalHits;
 
         double betterAcc = amountWithAcc > 0
             ? ((countGreat - Math.Max(totalHits - amountWithAcc, 0)) * 6 + countOk * 2 + countMeh) / (double)(amountWithAcc * 6)
@@ -258,9 +263,9 @@ public static class OsuPerformanceCalculator
 
     private static double CalculateLegacyScoreMissCount(
         OsuDifficultyAttributes attrs, Mods mods, double accuracy, int scoreMaxCombo,
-        int countGreat, int countOk, int countMeh, int countMiss, int legacyScore)
+        int countGreat, int countOk, int countMeh, int countMiss, long legacyScore)
     {
-        if (attrs.MaxCombo == 0) return 0;
+        if (attrs.MaxCombo <= 2 || attrs.LegacyScoreBaseMultiplier <= 0) return countMiss;
 
         double scoreV1Mult = attrs.LegacyScoreBaseMultiplier * mods.ScoreMultiplier();
         double rawComboScore = attrs.MaximumLegacyComboScore / (300.0 / 25.0 * attrs.LegacyScoreBaseMultiplier);
@@ -282,12 +287,12 @@ public static class OsuPerformanceCalculator
     private static double CalcScoreAtCombo(
         double combo, double relComboPerObj, double scoreV1Mult, double accuracy, int totalHits, int countMiss, OsuDifficultyAttributes attrs)
     {
-        double estObjects = combo / relComboPerObj - 1;
-        double comboScore = relComboPerObj > 0
-            ? (2 * (relComboPerObj - 1) + (estObjects - 1) * relComboPerObj) * estObjects / 2.0
-            : 0;
-        comboScore *= accuracy * 300.0 / 25.0 * scoreV1Mult;
-        double objectsHit = (totalHits - countMiss) * combo / attrs.MaxCombo;
+        if (attrs.MaxCombo <= 0 || relComboPerObj <= 0 || combo <= 0) return 0;
+
+        double estObjects = Math.Max(0.0, combo / relComboPerObj - 1);
+        double comboScore = (2 * (relComboPerObj - 1) + (estObjects - 1) * relComboPerObj) * estObjects / 2.0;
+        comboScore = Math.Max(0.0, comboScore) * accuracy * 300.0 / 25.0 * scoreV1Mult;
+        double objectsHit = Math.Max(0.0, (totalHits - countMiss) * combo / attrs.MaxCombo);
         double nonComboScore = (300.0 + attrs.NestedScorePerObject) * accuracy * objectsHit;
         return comboScore + nonComboScore;
     }
@@ -309,12 +314,13 @@ public static class OsuPerformanceCalculator
     }
 
     private static double CalculateEstimatedSliderBreaks(
-        double topWeightedSliderFactor, OsuDifficultyAttributes attrs, int scoreMaxCombo, int countOk, double effectiveMissCount)
+        double topWeightedSliderFactor, OsuDifficultyAttributes attrs, int scoreMaxCombo, int countOk, int countMeh, bool usingClassicSliderAccuracy, double effectiveMissCount)
     {
-        if (countOk == 0) return 0;
+        int nonMissMistakes = usingClassicSliderAccuracy ? countOk : countOk + countMeh;
+        if (nonMissMistakes <= 0) return 0;
         double missedComboPct = 1.0 - (double)scoreMaxCombo / Math.Max(1, attrs.MaxCombo);
-        double estBreaks = Math.Min(countOk, effectiveMissCount * topWeightedSliderFactor);
-        double okAdj = ((countOk - estBreaks) + 0.5) / countOk;
+        double estBreaks = Math.Min(nonMissMistakes, effectiveMissCount * topWeightedSliderFactor);
+        double okAdj = (nonMissMistakes - estBreaks + 0.5) / nonMissMistakes;
         estBreaks *= DiffUtils.Smoothstep(effectiveMissCount, 1, 2);
         return estBreaks * okAdj * DiffUtils.Logistic(missedComboPct, 0.33, 15);
     }
@@ -345,14 +351,14 @@ public static class OsuPerformanceCalculator
             deviation = greatHw / (Math.Sqrt(2) * DiffUtils.ErfInv(pLower));
             double tail = Math.Sqrt(2 / Math.PI) * okHw * Math.Exp(-0.5 * Math.Pow(okHw / deviation, 2))
                           / (deviation * DiffUtils.Erf(okHw / (Math.Sqrt(2) * deviation)));
-            deviation *= Math.Sqrt(1 - tail);
+            deviation *= Math.Sqrt(Math.Max(0.0, 1.0 - tail));
         }
         else
         {
             deviation = okHw / Math.Sqrt(3);
         }
 
-        double mehVar = (mehHw * mehHw + okHw * okHw + okHw * okHw) / 3.0;
+        double mehVar = (mehHw * mehHw + okHw * mehHw + okHw * okHw) / 3.0;
         return Math.Sqrt(((relGreat + relOk) * deviation * deviation + relMeh * mehVar) / (relGreat + relOk + relMeh));
     }
 

@@ -7,6 +7,37 @@ namespace OsuRender.Core.Replays;
 
 public static class ReplayParser
 {
+    private const int MaxReplayStringBytes = 16 * 1024 * 1024;
+    private const int MaxCompressedReplayBytes = 64 * 1024 * 1024;
+    private const int MaxDecompressedReplayBytes = 64 * 1024 * 1024;
+
+    private sealed class BoundedMemoryStream : MemoryStream
+    {
+        private readonly int _maxBytes;
+        public BoundedMemoryStream(int maxBytes, int initialCapacity) : base(initialCapacity) => _maxBytes = maxBytes;
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (Length + count > _maxBytes)
+                throw new InvalidDataException($"Decompressed replay exceeds limit of {_maxBytes} bytes.");
+            base.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (Length + buffer.Length > _maxBytes)
+                throw new InvalidDataException($"Decompressed replay exceeds limit of {_maxBytes} bytes.");
+            base.Write(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            if (Length + 1 > _maxBytes)
+                throw new InvalidDataException($"Decompressed replay exceeds limit of {_maxBytes} bytes.");
+            base.WriteByte(value);
+        }
+    }
+
     public static Replay ParseFile(string filePath, bool parseFrames = true)
     {
         using var fs = File.OpenRead(filePath);
@@ -40,13 +71,25 @@ public static class ReplayParser
         };
 
         int dataLength = br.ReadInt32();
+        if (dataLength < 0 || dataLength > MaxCompressedReplayBytes)
+            throw new InvalidDataException($"Invalid compressed replay length: {dataLength}");
+
         if (dataLength > 0)
         {
-            byte[] compressed = br.ReadBytes(dataLength);
-            if (parseFrames)
+            if (!parseFrames && stream.CanSeek)
             {
-                string decompressed = DecompressLzma(compressed);
-                ParseFramesString(decompressed, replay);
+                if (stream.Position + dataLength > stream.Length)
+                    throw new EndOfStreamException("Replay data length exceeds stream length.");
+                stream.Seek(dataLength, SeekOrigin.Current);
+            }
+            else
+            {
+                byte[] compressed = ReadExactBytes(br, dataLength);
+                if (parseFrames)
+                {
+                    string decompressed = DecompressLzma(compressed);
+                    ParseFramesString(decompressed, replay);
+                }
             }
         }
 
@@ -58,10 +101,24 @@ public static class ReplayParser
         return replay;
     }
 
+    private static byte[] ReadExactBytes(BinaryReader br, int count)
+    {
+        byte[] bytes = new byte[count];
+        int offset = 0;
+        while (offset < count)
+        {
+            int n = br.Read(bytes, offset, count - offset);
+            if (n == 0)
+                throw new EndOfStreamException($"Unexpected end of stream while reading {count} bytes.");
+            offset += n;
+        }
+        return bytes;
+    }
+
     private static DateTime SafeFromTicks(long ticks)
     {
-        if (ticks <= DateTime.MinValue.Ticks || ticks >= DateTime.MaxValue.Ticks)
-            return DateTime.UtcNow;
+        if (ticks <= DateTime.MinValue.Ticks || ticks >= DateTime.MaxValue.Ticks || ticks == 0)
+            return DateTime.UnixEpoch;
         return new DateTime(ticks, DateTimeKind.Utc);
     }
 
@@ -73,23 +130,31 @@ public static class ReplayParser
             throw new InvalidDataException($"Unexpected osu! string marker 0x{marker:X2}");
 
         int byteCount = ReadUleb128(br);
-        if (byteCount <= 0) return string.Empty;
-        byte[] bytes = br.ReadBytes(byteCount);
+        if (byteCount < 0 || byteCount > MaxReplayStringBytes)
+            throw new InvalidDataException($"Invalid osu! string byte length: {byteCount}");
+        if (byteCount == 0) return string.Empty;
+
+        byte[] bytes = ReadExactBytes(br, byteCount);
         return Encoding.UTF8.GetString(bytes);
     }
 
     internal static int ReadUleb128(BinaryReader br)
     {
-        int result = 0;
+        uint result = 0;
         int shift = 0;
-        while (true)
+        for (int i = 0; i < 5; i++)
         {
             byte b = br.ReadByte();
-            result |= (b & 0x7F) << shift;
-            if ((b & 0x80) == 0) break;
+            result |= (uint)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+            {
+                if (result > int.MaxValue)
+                    throw new InvalidDataException("ULEB128 length exceeds Int32.MaxValue.");
+                return (int)result;
+            }
             shift += 7;
         }
-        return result;
+        throw new InvalidDataException("Malformed ULEB128 exceeded 5 bytes.");
     }
 
     private static string DecompressLzma(byte[] compressed)
@@ -98,19 +163,22 @@ public static class ReplayParser
 
         using var input = new MemoryStream(compressed);
         byte[] properties = new byte[5];
-        if (input.Read(properties, 0, 5) != 5) return string.Empty;
+        input.ReadExactly(properties, 0, 5);
 
         byte[] sizeBytes = new byte[8];
-        if (input.Read(sizeBytes, 0, 8) != 8) return string.Empty;
+        input.ReadExactly(sizeBytes, 0, 8);
         long outSize = BitConverter.ToInt64(sizeBytes, 0);
+        if (outSize > MaxDecompressedReplayBytes)
+            throw new InvalidDataException($"Declared replay uncompressed size {outSize} exceeds limit.");
 
         var decoder = new SevenZip.Compression.LZMA.Decoder();
         decoder.SetDecoderProperties(properties);
 
-        using var output = new MemoryStream(outSize > 0 && outSize < 64 * 1024 * 1024 ? (int)outSize : 4096);
+        int initCap = outSize > 0 ? (int)Math.Min(outSize, MaxDecompressedReplayBytes) : 4096;
+        using var output = new BoundedMemoryStream(MaxDecompressedReplayBytes, initCap);
         long compressedSize = input.Length - input.Position;
         decoder.Code(input, output, compressedSize, outSize, null);
-        return Encoding.UTF8.GetString(output.ToArray());
+        return Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
     }
 
     private static void ParseFramesString(string raw, Replay replay)
@@ -118,6 +186,7 @@ public static class ReplayParser
         if (string.IsNullOrEmpty(raw)) return;
 
         double currentTime = 0;
+        double lastEmittedTime = double.NegativeInfinity;
         var span = raw.AsSpan();
         int start = 0;
         int rawIndex = 0;
@@ -146,11 +215,11 @@ public static class ReplayParser
             var sY = rest2[..p3];
             var sKeys = rest2[(p3 + 1)..];
 
-            if (!double.TryParse(sW, NumberStyles.Float, CultureInfo.InvariantCulture, out double w))
+            if (!double.TryParse(sW, NumberStyles.Float, CultureInfo.InvariantCulture, out double w) || !double.IsFinite(w))
                 continue;
-            if (!float.TryParse(sX, NumberStyles.Float, CultureInfo.InvariantCulture, out float x))
+            if (!float.TryParse(sX, NumberStyles.Float, CultureInfo.InvariantCulture, out float x) || !float.IsFinite(x))
                 continue;
-            if (!float.TryParse(sY, NumberStyles.Float, CultureInfo.InvariantCulture, out float y))
+            if (!float.TryParse(sY, NumberStyles.Float, CultureInfo.InvariantCulture, out float y) || !float.IsFinite(y))
                 continue;
             if (!int.TryParse(sKeys, NumberStyles.Integer, CultureInfo.InvariantCulture, out int keys))
                 continue;
@@ -171,7 +240,11 @@ public static class ReplayParser
             if (w < 0)
                 continue;
 
-            replay.Frames.Add(new ReplayFrame(currentTime, x, y, (ReplayKeys)keys));
+            double emittedTime = double.IsNegativeInfinity(lastEmittedTime)
+                ? currentTime
+                : Math.Max(lastEmittedTime, currentTime);
+            lastEmittedTime = emittedTime;
+            replay.Frames.Add(new ReplayFrame(emittedTime, x, y, (ReplayKeys)keys));
         }
     }
 }

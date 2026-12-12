@@ -9,8 +9,16 @@ using Silk.NET.OpenGL;
 using Silk.NET.OpenGL.Extensions.ImGui;
 using Silk.NET.Windowing;
 using Silk.NET.Windowing.Glfw;
+using OsuRender.App.Export;
+using OsuRender.App.Graphics;
+using OsuRender.App.Scene;
 using OsuRender.App.Ui;
+using OsuRender.Core.Audio;
+using OsuRender.Core.Beatmaps;
+using OsuRender.Core.Replays;
 using OsuRender.Core.Settings;
+using OsuRender.Core.Simulation;
+using OsuRender.Core.Skinning;
 
 namespace OsuRender.App;
 
@@ -32,7 +40,7 @@ public static class Program
         get
         {
             var v = typeof(Program).Assembly.GetName().Version;
-            if (v == null) return "1.1.0";
+            if (v == null) return "1.3.0";
             return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
     }
@@ -48,10 +56,20 @@ public static class Program
         catch { }
 
         bool smokeTest = args.Contains("--smoke", StringComparer.OrdinalIgnoreCase);
+        bool renderCli = args.Contains("--render", StringComparer.OrdinalIgnoreCase);
         string? screenshotPath = null;
         string? initialTab = null;
         double? previewFrameMs = null;
         string? previewSkin = null;
+        string? osrPath = null;
+        string? osuPath = null;
+        string? outPath = null;
+        int? cliWidth = null;
+        int? cliHeight = null;
+        int? cliFps = null;
+        int? cliQuality = null;
+        int? cliMotionBlur = null;
+        VideoCodecType? cliCodec = null;
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--screenshot", StringComparison.OrdinalIgnoreCase))
@@ -63,14 +81,39 @@ public static class Program
                 previewFrameMs = pms;
             else if (args[i].Equals("--skin", StringComparison.OrdinalIgnoreCase))
                 previewSkin = args[i + 1];
+            else if (args[i].Equals("--osr", StringComparison.OrdinalIgnoreCase))
+                osrPath = args[i + 1];
+            else if (args[i].Equals("--osu", StringComparison.OrdinalIgnoreCase))
+                osuPath = args[i + 1];
+            else if (args[i].Equals("--out", StringComparison.OrdinalIgnoreCase))
+                outPath = args[i + 1];
+            else if (args[i].Equals("--width", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out int cw))
+                cliWidth = cw;
+            else if (args[i].Equals("--height", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out int ch))
+                cliHeight = ch;
+            else if (args[i].Equals("--fps", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out int cfps))
+                cliFps = cfps;
+            else if (args[i].Equals("--quality", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out int cq))
+                cliQuality = cq;
+            else if (args[i].Equals("--motion-blur", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out int cmb))
+                cliMotionBlur = cmb;
+            else if (args[i].Equals("--codec", StringComparison.OrdinalIgnoreCase) && Enum.TryParse<VideoCodecType>(args[i + 1], ignoreCase: true, out var parsedCodec))
+                cliCodec = parsedCodec;
         }
 
-        bool isHeadless = smokeTest || screenshotPath != null;
+        bool isHeadless = smokeTest || renderCli || screenshotPath != null;
 
         try
         {
             var settings = AppSettings.Load();
             L10n.SetLanguage(settings.UiLanguage);
+
+            if (renderCli)
+            {
+                int exitCode = RunHeadlessRender(settings, osrPath, osuPath, outPath, previewSkin, cliWidth, cliHeight, cliFps, cliCodec, cliQuality, cliMotionBlur);
+                Environment.Exit(exitCode);
+                return;
+            }
 
             float dpiScale = GetSystemDpiScale();
             UiTheme.Scale = dpiScale;
@@ -152,7 +195,9 @@ public static class Program
                             cfg.GlyphOffset = new System.Numerics.Vector2(0f, -MathF.Round(1f * dpiScale));
 
                             var reg = io.Fonts.AddFontFromFileTTF(bodyFontPath, regPx, cfg, ranges);
+                            MergeCjkFonts(io, fontsDir, regPx, dpiScale);
                             var heading = io.Fonts.AddFontFromFileTTF(headingFontPath, headPx, cfg, ranges);
+                            MergeCjkFonts(io, fontsDir, headPx, dpiScale);
                             var title = io.Fonts.AddFontFromFileTTF(headingFontPath, titlePx, cfg, ranges);
 
                             ImGuiNative.ImFontConfig_destroy(rawCfg);
@@ -225,7 +270,8 @@ public static class Program
         {
             try
             {
-                string logPath = Path.Combine(AppContext.BaseDirectory, "crash.log");
+                Directory.CreateDirectory(AppSettings.AppDataDirectory);
+                string logPath = Path.Combine(AppSettings.AppDataDirectory, "crash.log");
                 File.WriteAllText(logPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}\n{ex}");
             }
             catch { }
@@ -311,5 +357,156 @@ public static class Program
         }
         bmp.UnlockBits(data);
         bmp.Save(path, ImageFormat.Png);
+    }
+
+    private static unsafe void MergeCjkFonts(ImGuiIOPtr io, string fontsDir, float pxSize, float dpiScale)
+    {
+        (string[] Candidates, nint Ranges)[] groups =
+        {
+            (new[] { "meiryo.ttc", "YuGothM.ttc", "msgothic.ttc" }, io.Fonts.GetGlyphRangesJapanese()),
+            (new[] { "malgun.ttf" }, io.Fonts.GetGlyphRangesKorean()),
+            (new[] { "msyh.ttc", "simhei.ttf" }, io.Fonts.GetGlyphRangesChineseSimplifiedCommon())
+        };
+
+        ImFontConfig* rawMergeCfg = ImGuiNative.ImFontConfig_ImFontConfig();
+        try
+        {
+            var mcfg = new ImFontConfigPtr(rawMergeCfg);
+            mcfg.MergeMode = true;
+            mcfg.OversampleH = 1;
+            mcfg.OversampleV = 1;
+            mcfg.PixelSnapH = true;
+            mcfg.GlyphOffset = new System.Numerics.Vector2(0f, -MathF.Round(1f * dpiScale));
+
+            foreach (var (candidates, cjkRanges) in groups)
+            {
+                foreach (var file in candidates)
+                {
+                    string full = Path.Combine(fontsDir, file);
+                    if (File.Exists(full))
+                    {
+                        io.Fonts.AddFontFromFileTTF(full, pxSize, mcfg, cjkRanges);
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ImGuiNative.ImFontConfig_destroy(rawMergeCfg);
+        }
+    }
+
+    private static int RunHeadlessRender(
+        AppSettings settings,
+        string? osrPath,
+        string? osuPath,
+        string? outPath,
+        string? skinArg,
+        int? widthArg,
+        int? heightArg,
+        int? fpsArg,
+        VideoCodecType? codecArg,
+        int? qualityArg,
+        int? motionBlurArg)
+    {
+        if (string.IsNullOrWhiteSpace(osrPath) || !File.Exists(osrPath) ||
+            string.IsNullOrWhiteSpace(osuPath) || !File.Exists(osuPath) ||
+            string.IsNullOrWhiteSpace(outPath))
+        {
+            Console.Error.WriteLine("Usage: OsuRender.exe --render --osr <replay.osr> --osu <beatmap.osu> --out <output.mp4> [--skin <name|dir>] [--width 1920] [--height 1080] [--fps 60] [--codec AutoNvenc|H264Nvenc|HevcNvenc|H264Amf|HevcAmf|H264Qsv|HevcQsv|LibX264] [--quality 20] [--motion-blur 1|2|4|8]");
+            return 2;
+        }
+
+        if (widthArg.HasValue) settings.VideoWidth = widthArg.Value;
+        if (heightArg.HasValue) settings.VideoHeight = heightArg.Value;
+        if (fpsArg.HasValue) settings.Fps = fpsArg.Value;
+        if (codecArg.HasValue) settings.Codec = codecArg.Value;
+        if (qualityArg.HasValue) settings.Quality = qualityArg.Value;
+        if (motionBlurArg.HasValue) settings.MotionBlurSamples = motionBlurArg.Value;
+        settings.ValidateAndNormalize();
+
+        string? skinDir = null;
+        if (!string.IsNullOrWhiteSpace(skinArg))
+        {
+            if (Directory.Exists(skinArg))
+                skinDir = skinArg;
+            else if (!string.IsNullOrWhiteSpace(settings.OsuPath))
+                skinDir = Path.Combine(settings.OsuPath, "Skins", skinArg);
+        }
+        else if (!string.IsNullOrWhiteSpace(settings.SelectedSkin) && !string.IsNullOrWhiteSpace(settings.OsuPath))
+        {
+            skinDir = Path.Combine(settings.OsuPath, "Skins", settings.SelectedSkin);
+        }
+
+        var map = BeatmapParser.ParseFile(osuPath);
+        var replay = ReplayParser.ParseFile(osrPath);
+        if (replay.GameMode != 0)
+        {
+            Console.Error.WriteLine(L10n.ErrOnlyStandard);
+            return 2;
+        }
+
+        var diff = DifficultyMods.PrepareBeatmapForMods(map, replay.Mods);
+        var sim = HitSimulator.Simulate(map, replay, diff);
+        PpTimeline.PopulatePp(map, replay.Mods, sim);
+        var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, settings.UseBeatmapSkin);
+        var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
+            settings.MusicVolume, settings.HitsoundVolume, settings.UseBeatmapHitsounds,
+            skinData.Config.LayeredHitSounds);
+
+        GlfwWindowing.RegisterPlatform();
+        var options = WindowOptions.Default with
+        {
+            Size = new Silk.NET.Maths.Vector2D<int>(Math.Min(640, settings.VideoWidth), Math.Min(360, settings.VideoHeight)),
+            Title = "OsuRender CLI",
+            VSync = false,
+            IsVisible = false,
+            API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3))
+        };
+
+        int exitCode = 0;
+        bool executed = false;
+        using var window = Window.Create(options);
+        GL? gl = null;
+        window.Load += () => gl = window.CreateOpenGL();
+        window.Render += _ =>
+        {
+            if (executed || gl == null) return;
+            executed = true;
+            try
+            {
+                using var scene = new PlayfieldScene(gl, settings.VideoWidth, settings.VideoHeight);
+                using var skinRes = new SkinResources(gl, skinData);
+                scene.LoadSession(map, replay, diff, sim, skinRes, settings, audio.StartBeatmapMs, audio.EndBeatmapMs);
+                using var exporter = new VideoExporter(
+                    gl, scene, audio,
+                    settings.VideoWidth, settings.VideoHeight, settings.Fps,
+                    settings.Codec, settings.Quality, outPath,
+                    motionBlurSamples: settings.MotionBlurSamples);
+                exporter.RunToCompletion();
+                if (!string.IsNullOrEmpty(exporter.ErrorMessage))
+                {
+                    Console.Error.WriteLine($"Export failed: {exporter.ErrorMessage}");
+                    exitCode = 1;
+                }
+                else
+                {
+                    Console.WriteLine($"Rendered {exporter.TotalFrames} frames using {exporter.CodecUsed} at {exporter.RenderFps:0.1} fps in {exporter.ElapsedSeconds:0.1}s -> {exporter.OutputPath}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex);
+                exitCode = 1;
+            }
+            finally
+            {
+                window.Close();
+            }
+        };
+        window.Closing += () => gl?.Dispose();
+        window.Run();
+        return exitCode;
     }
 }

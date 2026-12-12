@@ -1,3 +1,4 @@
+using System.Globalization;
 using OsuRender.Core.Settings;
 
 namespace OsuRender.App.Ui;
@@ -40,8 +41,12 @@ public static class L10n
     {
         VideoCodecType.H264Nvenc => "NVENC H.264",
         VideoCodecType.HevcNvenc => "NVENC HEVC",
+        VideoCodecType.H264Amf => "AMD AMF H.264",
+        VideoCodecType.HevcAmf => "AMD AMF HEVC",
+        VideoCodecType.H264Qsv => "Intel QSV H.264",
+        VideoCodecType.HevcQsv => "Intel QSV HEVC",
         VideoCodecType.LibX264 => "CPU x264",
-        _ => Pick("Auto (NVENC)", "Авто (NVENC)")
+        _ => Pick("Auto (HW)", "Авто (GPU)")
     };
 
     // Update banner & status
@@ -84,8 +89,8 @@ public static class L10n
     public static string PreviewPause => Pick("Pause (Space)", "Пауза (Space)");
     public static string PreviewPlay => Pick("Play (Space)", "Играть (Space)");
     public static string PreviewHint => Pick(
-        "  <- / -> : ±5s   |   Click bottom bar to seek",
-        "  <- / -> : ±5с   |   Клик по полосе внизу: перемотка");
+        "  <- / -> : ±5s   |   Drag bottom bar to seek",
+        "  <- / -> : ±5с   |   Перетащите полосу внизу для перемотки");
 
     // Replays tab
     public static string LabelOsuFolder => Pick("osu! folder:", "Папка osu!:");
@@ -101,6 +106,12 @@ public static class L10n
     public static string SearchReplaysHint => Pick(
         "Search by beatmap, player or mods...",
         "Поиск по названию карты, игроку или модам...");
+    public static string SortDate => Pick("Sort: Date", "Сорт: Дата");
+    public static string SortAccuracy => Pick("Sort: Accuracy", "Сорт: Точность");
+    public static string SortStars => Pick("Sort: Stars", "Сорт: Звёзды");
+    public static string SortTitle => Pick("Sort: Title", "Сорт: Название");
+    public static string ChkScanAutosaved => Pick("Include Data\\r autosaved", "Включать автосейвы (Data\\r)");
+    public static string TileMissLabel => Pick("MISS", "ПРОМАХ");
     public static string LoadingReplays => Pick("Loading replay list...", "Загрузка списка реплеев...");
     public static string NoReplaysFound => Pick(
         "No .osr files found in Replays folder.",
@@ -112,8 +123,8 @@ public static class L10n
     public static string StatMaxCombo => Pick("MAX COMBO", "МАКС. КОМБО");
     public static string LabelScore(int score) => Pick($"Score: {score:N0}", $"Счёт: {score:N0}");
     public static string LabelDate(DateTime localTime) => Pick(
-        $"Date: {localTime:yyyy-MM-dd HH:mm}",
-        $"Дата: {localTime:yyyy-MM-dd HH:mm}");
+        $"Date: {localTime.ToString("yyyy-MM-dd HH\\:mm", CultureInfo.InvariantCulture)}",
+        $"Дата: {localTime.ToString("yyyy-MM-dd HH\\:mm", CultureInfo.InvariantCulture)}");
     public static string BadgeMapFound => Pick(
         "Beatmap found · ready to render",
         "Карта найдена · готово к рендеру");
@@ -178,20 +189,33 @@ public static class L10n
     public static string LabelHeight => Pick("Height", "Высота");
     public static string LabelFps => Pick("Frame rate (FPS)", "Частота кадров (FPS)");
     public static string LabelCodecQuality => Pick("Codec & Quality", "Кодек и качество");
-    public static string SliderQuality => Pick(
-        "Quality CQ/CRF (lower = higher bitrate)",
-        "Качество CQ/CRF (меньше = выше битрейт)");
+    public static string SliderQuality => Pick("Quality (CQ/CRF)", "Качество (CQ/CRF)");
     public static string LabelOutputFolder => Pick("Folder", "Папка");
     public static string BtnChooseFolder => Pick("Choose...", "Выбрать...");
     public static string LabelOutputFile => Pick("File", "Файл");
+    public static string LabelPresets => Pick("Quick Presets", "Быстрые пресеты");
+    public static string LabelMotionBlur => Pick("Motion Blur", "Размытие в движении");
+    public static string MotionBlurOff => Pick("Off (1x)", "Выкл (1x)");
+    public static string BtnAddToQueue => Pick("+ Queue", "+ В очередь");
+    public static string BtnRenderQueue(int count) => Pick($"Render Queue ({count})", $"Рендер очереди ({count})");
+    public static string BtnClearQueue => Pick("Clear", "Очистить");
+    public static string QueueTitle(int count) => Pick($"Batch Queue ({count})", $"Очередь рендера ({count})");
+    public static string QueueEmpty => Pick("Queue is empty — select a replay and click + Queue.", "Очередь пуста — выберите реплей и нажмите + В очередь.");
+    public static string QueueItemProgress(int current, int total) => Pick($"Queue item {current} / {total}", $"Очередь: {current} / {total}");
+    public static string UnknownError => Pick("Unknown error", "Неизвестная ошибка");
 
     // Visuals tab
     public static string VisualsTitle => Pick("Visuals, Audio & HUD", "Внешний вид, звук и HUD");
     public static string CardPlayfield => Pick("Playfield", "Игровое поле");
     public static string SliderBgDim => Pick("Background dim: %.0f%%", "Затемнение фона: %.0f%%");
+    public static string SliderBodyOpacity => Pick("Slider opacity: %.0f%%", "Прозрачность слайдеров: %.0f%%");
     public static string SliderCursorSize => Pick("Cursor size: %.2fx", "Размер курсора: %.2fx");
     public static string SliderCursorTrail => Pick("Cursor trail: %.2fx", "Длина следа: %.2fx");
+    public static string LabelTrailStyle => Pick("Trail style:", "Хвост курсора:");
+    public static string TrailOsuAuthentic => Pick("osu! Authentic", "Как в osu!");
+    public static string TrailContinuous => Pick("Continuous", "Сплошной");
     public static string ChkSnakingSliders => Pick("Snaking sliders", "Snaking слайдеры");
+    public static string ChkSnakingOutSliders => Pick("Snaking-out", "Сворачивать хвост");
     public static string CardAudioProfile => Pick("Audio & Default Profile", "Звук и профиль по умолчанию");
     public static string SliderMusicVol => Pick("Music volume: %.0f%%", "Громкость музыки: %.0f%%");
     public static string SliderHitsoundVol => Pick("Hitsound volume: %.0f%%", "Громкость хитсаундов: %.0f%%");
@@ -211,6 +235,19 @@ public static class L10n
     public static string ChkMods => Pick("Mods", "Моды");
     public static string ChkPlayerName => Pick("Player & Beatmap Name", "Имя игрока и карты");
     public static string ChkProgressBar => Pick("Progress Bar", "Прогресс-бар");
+    public static string ChkStrainGraph => Pick("Strain Graph", "График сложности");
+    public static string ChkHitCounters => Pick("Hit Counters (100/50/Miss)", "Счётчики (100/50/Miss)");
+
+    // Results screen
+    public static string ResultsPlayedBy(string player, string mods) => Pick(
+        $"Played by {player}   |   Mods: {mods}",
+        $"Игрок: {player}   |   Моды: {mods}");
+    public static string ResultsScore => Pick("Score", "Счёт");
+    public static string ResultsMiss => Pick("Miss", "Промахи");
+    public static string ResultsMaxCombo => Pick("Max Combo", "Макс. комбо");
+    public static string ResultsAccuracy => Pick("Accuracy", "Точность");
+    public static string ResultsUnstableRate => Pick("Unstable Rate", "UR");
+    public static string ResultsPerformance => Pick("Performance", "PP");
 
     // Export modal
     public static string ExportModalTitle => Pick("Render Video", "Рендер видео");

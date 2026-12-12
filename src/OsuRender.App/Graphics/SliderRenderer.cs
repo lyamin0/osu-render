@@ -11,22 +11,28 @@ public sealed class SliderRenderer : IDisposable
     private struct ConeVertex
     {
         public Vector2 Pos;
-        public float Dist; // 0 = centerline, 1 = outer edge
+        public float Dist; // 0 = centerline, 1 = outer edge, SkirtFactor = outer AA skirt
     }
+
+    private readonly record struct MeshKey(Slider Slider, int RadiusKey, int OffsetXKey, int OffsetYKey);
 
     private sealed class CachedMesh : IDisposable
     {
         public uint Vao;
         public uint Vbo;
         public int VertexCount;
+        public Vector2 MinBound;
+        public Vector2 MaxBound;
         private readonly GL _gl;
 
-        public CachedMesh(GL gl, uint vao, uint vbo, int count)
+        public CachedMesh(GL gl, uint vao, uint vbo, int count, Vector2 minBound, Vector2 maxBound)
         {
             _gl = gl;
             Vao = vao;
             Vbo = vbo;
             VertexCount = count;
+            MinBound = minBound;
+            MaxBound = maxBound;
         }
 
         public void Dispose()
@@ -37,6 +43,7 @@ public sealed class SliderRenderer : IDisposable
     }
 
     private const int ConeSegments = 36;
+    private const float SkirtFactor = 1.06f;
 
     private readonly GL _gl;
     private readonly GlShader _coneShader;
@@ -47,28 +54,31 @@ public sealed class SliderRenderer : IDisposable
     private readonly uint _quadVbo;
     private readonly uint _dynVao;
     private readonly uint _dynVbo;
-    private readonly Dictionary<Slider, CachedMesh> _meshCache = new();
+    private readonly Dictionary<MeshKey, CachedMesh> _meshCache = new();
     private readonly List<ConeVertex> _scratchVerts = new(4096);
+    private readonly List<Vector2> _scratchPoints = new(256);
 
     private const string ConeVert = """
         #version 330 core
         layout(location = 0) in vec2 aPos;
         layout(location = 1) in float aDist;
         uniform mat4 uProj;
+        uniform float uSkirtFactor;
         out float vDist;
         void main() {
             vDist = aDist;
             vec4 p = uProj * vec4(aPos, 0.0, 1.0);
-            gl_Position = vec4(p.xy, aDist * 2.0 - 1.0, 1.0);
+            gl_Position = vec4(p.xy, (aDist / uSkirtFactor) * 2.0 - 1.0, 1.0);
         }
         """;
 
     private const string ConeFrag = """
         #version 330 core
         in float vDist;
+        uniform float uSkirtFactor;
         out vec4 FragColor;
         void main() {
-            FragColor = vec4(1.0 - vDist, 0.0, 0.0, 1.0);
+            FragColor = vec4(max(0.0, uSkirtFactor - vDist), 0.0, 0.0, 1.0);
         }
         """;
 
@@ -90,28 +100,31 @@ public sealed class SliderRenderer : IDisposable
         uniform vec4 uBorderColor;
         uniform vec4 uTrackColor;
         uniform float uAlpha;
+        uniform float uBodyOpacity;
+        uniform float uSkirtFactor;
         out vec4 FragColor;
         void main() {
             float r = texture(uSliderTex, vUv).r;
-            if (r <= 0.0005) discard;
-            float dist = 1.0 - r; // 0 = center, 1 = outer edge
+            if (r <= 0.0001) discard;
+            float dist = uSkirtFactor - r; // 0 = center, 1 = outer edge, 1..uSkirtFactor = AA skirt
 
-            // Screen-space derivative anti-aliasing: 1px crisp edges at every resolution (720p..4K)
-            float aa = clamp(fwidth(dist) * 1.15, 0.006, 0.025);
+            // Screen-space derivative anti-aliasing using outer AA skirt and 16-bit FBO precision
+            float aa = clamp(fwidth(dist) * 1.0, 0.002, 0.03);
             const float borderStart = 0.885;
 
-            float edgeAlpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
+            float edgeAlpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, dist);
+            if (edgeAlpha <= 0.001) discard;
             float borderMix = smoothstep(borderStart - aa, borderStart + aa, dist);
 
             // Authentic osu!stable SliderStyle 2 gradient (darker outer track, subtle lighter center)
             float innerT = clamp(dist / borderStart, 0.0, 1.0);
             vec3 innerCol = mix(uTrackColor.rgb * 0.78, uTrackColor.rgb * 0.42, innerT * innerT);
-            vec4 body = vec4(innerCol, 0.72);
+            vec4 body = vec4(innerCol, uBodyOpacity);
             vec4 border = vec4(uBorderColor.rgb, 0.98);
 
             vec4 col = mix(body, border, borderMix);
-            col.a *= edgeAlpha * uAlpha;
-            FragColor = col;
+            float outA = col.a * edgeAlpha * uAlpha;
+            FragColor = vec4(col.rgb * outA, outA);
         }
         """;
 
@@ -120,7 +133,7 @@ public sealed class SliderRenderer : IDisposable
         _gl = gl;
         _coneShader = new GlShader(gl, ConeVert, ConeFrag);
         _compositeShader = new GlShader(gl, CompositeVert, CompositeFrag);
-        _fbo = new GlFramebuffer(gl, width, height, samples: 0, withDepth: true);
+        _fbo = new GlFramebuffer(gl, width, height, samples: 0, withDepth: true, colorFormat: InternalFormat.R16f);
 
         // Fullscreen quad for compositing
         float[] quad =
@@ -160,7 +173,7 @@ public sealed class SliderRenderer : IDisposable
     {
         if (_fbo.Width == width && _fbo.Height == height) return;
         _fbo.Dispose();
-        _fbo = new GlFramebuffer(_gl, width, height, samples: 0, withDepth: true);
+        _fbo = new GlFramebuffer(_gl, width, height, samples: 0, withDepth: true, colorFormat: InternalFormat.R16f);
     }
 
     public void ClearCache()
@@ -180,15 +193,71 @@ public sealed class SliderRenderer : IDisposable
         int targetHeight,
         Vector4 trackColor,
         Vector4 borderColor,
-        float alpha)
+        float alpha,
+        float bodyOpacity = 0.45f,
+        double snakeStart = 0.0)
     {
         if (alpha <= 0.002f) return;
         Resize(targetWidth, targetHeight);
 
         Vector2 offset = new(slider.StackHeight * stackOffset);
 
-        // 1. Render slider geometry into offscreen depth FBO
+        int drawVertexCount;
+        uint drawVao;
+        Vector2 pfMin;
+        Vector2 pfMax;
+
+        double sStart = Math.Clamp(snakeStart, 0.0, 0.99);
+        double sEnd = Math.Clamp(snakeProgress, sStart + 0.005, 1.0);
+        if (sStart > 0.001 || sEnd < 0.999)
+        {
+            slider.Path.GetPathRange(sStart, sEnd, _scratchPoints);
+            BuildMeshVertices(_scratchPoints, offset, radius, _scratchVerts, out pfMin, out pfMax);
+            if (_scratchVerts.Count == 0) return;
+
+            _gl.BindVertexArray(_dynVao);
+            _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _dynVbo);
+            fixed (ConeVertex* pVerts = CollectionsMarshal.AsSpan(_scratchVerts))
+            {
+                _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(_scratchVerts.Count * sizeof(ConeVertex)), pVerts, BufferUsageARB.StreamDraw);
+            }
+            drawVao = _dynVao;
+            drawVertexCount = _scratchVerts.Count;
+        }
+        else
+        {
+            var mesh = GetOrCreateStaticMesh(slider, offset, radius);
+            if (mesh.VertexCount == 0) return;
+            drawVao = mesh.Vao;
+            drawVertexCount = mesh.VertexCount;
+            pfMin = mesh.MinBound;
+            pfMax = mesh.MaxBound;
+        }
+
+        // Convert playfield AABB to screen-space scissor box (reduces fillrate dramatically at high resolutions)
+        Vector4 ndc0 = Vector4.Transform(new Vector4(pfMin, 0f, 1f), playfieldProjection);
+        Vector4 ndc1 = Vector4.Transform(new Vector4(pfMax, 0f, 1f), playfieldProjection);
+        float minNdcX = MathF.Min(ndc0.X, ndc1.X);
+        float maxNdcX = MathF.Max(ndc0.X, ndc1.X);
+        float minNdcY = MathF.Min(ndc0.Y, ndc1.Y);
+        float maxNdcY = MathF.Max(ndc0.Y, ndc1.Y);
+
+        int scX0 = Math.Clamp((int)MathF.Floor((minNdcX * 0.5f + 0.5f) * targetWidth) - 4, 0, targetWidth);
+        int scX1 = Math.Clamp((int)MathF.Ceiling((maxNdcX * 0.5f + 0.5f) * targetWidth) + 4, 0, targetWidth);
+        int scY0 = Math.Clamp((int)MathF.Floor((minNdcY * 0.5f + 0.5f) * targetHeight) - 4, 0, targetHeight);
+        int scY1 = Math.Clamp((int)MathF.Ceiling((maxNdcY * 0.5f + 0.5f) * targetHeight) + 4, 0, targetHeight);
+        int scW = scX1 - scX0;
+        int scH = scY1 - scY0;
+        if (scW <= 0 || scH <= 0)
+        {
+            _gl.BindVertexArray(0);
+            return;
+        }
+
+        // 1. Render slider geometry into offscreen depth FBO inside scissor bounds
         _fbo.Bind();
+        _gl.Enable(EnableCap.ScissorTest);
+        _gl.Scissor(scX0, scY0, (uint)scW, (uint)scH);
         _gl.Disable(EnableCap.Blend);
         _gl.Enable(EnableCap.DepthTest);
         _gl.DepthMask(true);
@@ -199,59 +268,47 @@ public sealed class SliderRenderer : IDisposable
 
         _coneShader.Use();
         _coneShader.SetMatrix4("uProj", playfieldProjection);
+        _coneShader.SetFloat("uSkirtFactor", SkirtFactor);
 
-        if (snakeProgress < 0.999)
-        {
-            var pts = slider.Path.GetPathRange(0.0, Math.Max(0.01, snakeProgress));
-            BuildMeshVertices(pts, offset, radius, _scratchVerts);
-            if (_scratchVerts.Count > 0)
-            {
-                _gl.BindVertexArray(_dynVao);
-                _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _dynVbo);
-                fixed (ConeVertex* pVerts = CollectionsMarshal.AsSpan(_scratchVerts))
-                {
-                    _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(_scratchVerts.Count * sizeof(ConeVertex)), pVerts, BufferUsageARB.StreamDraw);
-                }
-                _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)_scratchVerts.Count);
-            }
-        }
-        else
-        {
-            var mesh = GetOrCreateStaticMesh(slider, offset, radius);
-            if (mesh.VertexCount > 0)
-            {
-                _gl.BindVertexArray(mesh.Vao);
-                _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)mesh.VertexCount);
-            }
-        }
+        _gl.BindVertexArray(drawVao);
+        _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)drawVertexCount);
 
-        // 2. Composite slider FBO back onto target FBO
+        // 2. Composite slider FBO back onto target FBO (premultiplied alpha + scissor bounds)
         _gl.BindFramebuffer(FramebufferTarget.Framebuffer, targetFbo);
         _gl.Viewport(0, 0, (uint)targetWidth, (uint)targetHeight);
         _gl.Disable(EnableCap.DepthTest);
         _gl.Enable(EnableCap.Blend);
-        _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+        _gl.BlendFunc(BlendingFactor.One, BlendingFactor.OneMinusSrcAlpha);
 
         _compositeShader.Use();
         _compositeShader.SetInt("uSliderTex", 0);
         _compositeShader.SetVector4("uTrackColor", trackColor);
         _compositeShader.SetVector4("uBorderColor", borderColor);
         _compositeShader.SetFloat("uAlpha", alpha);
+        _compositeShader.SetFloat("uBodyOpacity", Math.Clamp(bodyOpacity, 0f, 1f));
+        _compositeShader.SetFloat("uSkirtFactor", SkirtFactor);
 
         _gl.ActiveTexture(TextureUnit.Texture0);
         _gl.BindTexture(TextureTarget.Texture2D, _fbo.ColorTexture);
 
         _gl.BindVertexArray(_quadVao);
         _gl.DrawArrays(PrimitiveType.Triangles, 0, 6);
+        _gl.Disable(EnableCap.ScissorTest);
         _gl.BindVertexArray(0);
     }
 
     private unsafe CachedMesh GetOrCreateStaticMesh(Slider slider, Vector2 offset, float radius)
     {
-        if (_meshCache.TryGetValue(slider, out var cached))
+        var key = new MeshKey(
+            slider,
+            (int)MathF.Round(radius * 100f),
+            (int)MathF.Round(offset.X * 100f),
+            (int)MathF.Round(offset.Y * 100f));
+
+        if (_meshCache.TryGetValue(key, out var cached))
             return cached;
 
-        BuildMeshVertices(slider.Path.Points, offset, radius, _scratchVerts);
+        BuildMeshVertices(slider.Path.Points, offset, radius, _scratchVerts, out var minB, out var maxB);
         uint vao = _gl.GenVertexArray();
         uint vbo = _gl.GenBuffer();
 
@@ -270,22 +327,48 @@ public sealed class SliderRenderer : IDisposable
         _gl.VertexAttribPointer(1, 1, VertexAttribPointerType.Float, false, (uint)sizeof(ConeVertex), (void*)sizeof(Vector2));
         _gl.BindVertexArray(0);
 
-        cached = new CachedMesh(_gl, vao, vbo, _scratchVerts.Count);
-        _meshCache[slider] = cached;
+        cached = new CachedMesh(_gl, vao, vbo, _scratchVerts.Count, minB, maxB);
+        _meshCache[key] = cached;
         return cached;
     }
 
-    private static void BuildMeshVertices(IReadOnlyList<Vector2> points, Vector2 offset, float radius, List<ConeVertex> outVerts)
+    private static void BuildMeshVertices(
+        IReadOnlyList<Vector2> points,
+        Vector2 offset,
+        float radius,
+        List<ConeVertex> outVerts,
+        out Vector2 minBound,
+        out Vector2 maxBound)
     {
         outVerts.Clear();
-        if (points.Count == 0) return;
+        if (points.Count == 0)
+        {
+            minBound = Vector2.Zero;
+            maxBound = Vector2.Zero;
+            return;
+        }
 
         // Exact osu!stable visual slider radius matching 128px hitcircle overlay outer border
         float r = radius * 0.97f;
+        float outerR = r * SkirtFactor;
+
+        Vector2 minP = new(float.MaxValue, float.MaxValue);
+        Vector2 maxP = new(float.MinValue, float.MinValue);
+        for (int i = 0; i < points.Count; i++)
+        {
+            Vector2 pt = points[i] + offset;
+            if (pt.X < minP.X) minP.X = pt.X;
+            if (pt.Y < minP.Y) minP.Y = pt.Y;
+            if (pt.X > maxP.X) maxP.X = pt.X;
+            if (pt.Y > maxP.Y) maxP.Y = pt.Y;
+        }
+        Vector2 pad = new(outerR + 2f, outerR + 2f);
+        minBound = minP - pad;
+        maxBound = maxP + pad;
 
         if (points.Count == 1)
         {
-            EmitCone(points[0] + offset, r, outVerts);
+            EmitCone(points[0] + offset, outerR, outVerts);
             return;
         }
 
@@ -297,32 +380,44 @@ public sealed class SliderRenderer : IDisposable
             float len = d.Length();
             if (len < 1e-4f) continue;
 
-            Vector2 n = new(-d.Y / len * r, d.X / len * r);
+            Vector2 n = new(-d.Y / len * outerR, d.X / len * outerR);
 
-            // Left half-ribbon (centerline z=0 to outer +n z=1)
+            // Left half-ribbon (centerline Dist=0 to outer +n Dist=SkirtFactor)
             outVerts.Add(new ConeVertex { Pos = p0, Dist = 0f });
-            outVerts.Add(new ConeVertex { Pos = p0 + n, Dist = 1f });
-            outVerts.Add(new ConeVertex { Pos = p1 + n, Dist = 1f });
+            outVerts.Add(new ConeVertex { Pos = p0 + n, Dist = SkirtFactor });
+            outVerts.Add(new ConeVertex { Pos = p1 + n, Dist = SkirtFactor });
 
             outVerts.Add(new ConeVertex { Pos = p0, Dist = 0f });
-            outVerts.Add(new ConeVertex { Pos = p1 + n, Dist = 1f });
+            outVerts.Add(new ConeVertex { Pos = p1 + n, Dist = SkirtFactor });
             outVerts.Add(new ConeVertex { Pos = p1, Dist = 0f });
 
-            // Right half-ribbon (centerline z=0 to outer -n z=1)
+            // Right half-ribbon (centerline Dist=0 to outer -n Dist=SkirtFactor)
             outVerts.Add(new ConeVertex { Pos = p0, Dist = 0f });
-            outVerts.Add(new ConeVertex { Pos = p1 - n, Dist = 1f });
-            outVerts.Add(new ConeVertex { Pos = p0 - n, Dist = 1f });
+            outVerts.Add(new ConeVertex { Pos = p1 - n, Dist = SkirtFactor });
+            outVerts.Add(new ConeVertex { Pos = p0 - n, Dist = SkirtFactor });
 
             outVerts.Add(new ConeVertex { Pos = p0, Dist = 0f });
             outVerts.Add(new ConeVertex { Pos = p1, Dist = 0f });
-            outVerts.Add(new ConeVertex { Pos = p1 - n, Dist = 1f });
+            outVerts.Add(new ConeVertex { Pos = p1 - n, Dist = SkirtFactor });
         }
 
-        // Emit caps/joins at vertices
-        for (int i = 0; i < points.Count; i++)
+        // Emit caps at endpoints and cones only at non-collinear joints
+        EmitCone(points[0] + offset, outerR, outVerts);
+        for (int i = 1; i < points.Count - 1; i++)
         {
-            EmitCone(points[i] + offset, r, outVerts);
+            Vector2 dPrev = points[i] - points[i - 1];
+            Vector2 dNext = points[i + 1] - points[i];
+            float lenPrev = dPrev.Length();
+            float lenNext = dNext.Length();
+            if (lenPrev > 1e-4f && lenNext > 1e-4f)
+            {
+                float dot = Vector2.Dot(dPrev / lenPrev, dNext / lenNext);
+                if (dot > 0.9995f)
+                    continue;
+            }
+            EmitCone(points[i] + offset, outerR, outVerts);
         }
+        EmitCone(points[^1] + offset, outerR, outVerts);
     }
 
     private static void EmitCone(Vector2 center, float radius, List<ConeVertex> outVerts)
@@ -335,8 +430,8 @@ public sealed class SliderRenderer : IDisposable
             Vector2 p1 = center + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * radius;
 
             outVerts.Add(new ConeVertex { Pos = center, Dist = 0f });
-            outVerts.Add(new ConeVertex { Pos = p0, Dist = 1f });
-            outVerts.Add(new ConeVertex { Pos = p1, Dist = 1f });
+            outVerts.Add(new ConeVertex { Pos = p0, Dist = SkirtFactor });
+            outVerts.Add(new ConeVertex { Pos = p1, Dist = SkirtFactor });
         }
     }
 

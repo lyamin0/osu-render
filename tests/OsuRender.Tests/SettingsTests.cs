@@ -15,7 +15,7 @@ public class SettingsTests
         Assert.Equal("en", s.UiLanguage);
         Assert.True(s.CheckUpdatesOnStartup);
         Assert.Equal(AppSettings.CurrentVersion, s.SettingsVersion);
-        Assert.Equal(3, AppSettings.CurrentVersion);
+        Assert.Equal(4, AppSettings.CurrentVersion);
         Assert.Contains("OsuRender", AppSettings.SettingsFilePath);
     }
 
@@ -114,10 +114,13 @@ public class SettingsTests
     [Fact]
     public void Load_MigratesV2ToV3_PreservesSettingsAndSetsNewDefaults()
     {
-        string tmp = Path.Combine(Path.GetTempPath(), $"osurender_v2_{Guid.NewGuid():N}.json");
+        string tmpDefault = Path.Combine(Path.GetTempPath(), $"osurender_v2_def_{Guid.NewGuid():N}.json");
+        string tmpExplicit = Path.Combine(Path.GetTempPath(), $"osurender_v2_exp_{Guid.NewGuid():N}.json");
+        string tmpFuture = Path.Combine(Path.GetTempPath(), $"osurender_v99_{Guid.NewGuid():N}.json");
         try
         {
-            File.WriteAllText(tmp, """
+            // v2 omitting CheckUpdatesOnStartup enables it during migration
+            File.WriteAllText(tmpDefault, """
                 {
                   "SettingsVersion": 2,
                   "OsuPath": "D:\\Games\\osu!",
@@ -126,33 +129,58 @@ public class SettingsTests
                   "MusicVolume": 0.6,
                   "HitsoundVolume": 0.4,
                   "UiLanguage": "   ",
-                  "CheckUpdatesOnStartup": false
                 }
                 """);
 
-            var loaded = AppSettings.Load(tmp);
-            Assert.Equal(3, loaded.SettingsVersion);
-            Assert.Equal(@"D:\Games\osu!", loaded.OsuPath);
-            Assert.Equal("CustomSkin", loaded.SelectedSkin);
-            Assert.Equal(0.75f, loaded.BackgroundDim, 3);
-            Assert.Equal(0.6f, loaded.MusicVolume, 3);
-            Assert.Equal(0.4f, loaded.HitsoundVolume, 3);
-            Assert.Equal("en", loaded.UiLanguage);
-            Assert.True(loaded.CheckUpdatesOnStartup);
+            var loadedDefault = AppSettings.Load(tmpDefault);
+            Assert.Equal(4, loadedDefault.SettingsVersion);
+            Assert.Equal(@"D:\Games\osu!", loadedDefault.OsuPath);
+            Assert.Equal("CustomSkin", loadedDefault.SelectedSkin);
+            Assert.Equal(0.75f, loadedDefault.BackgroundDim, 3);
+            Assert.Equal(0.6f, loadedDefault.MusicVolume, 3);
+            Assert.Equal(0.4f, loadedDefault.HitsoundVolume, 3);
+            Assert.Equal("en", loadedDefault.UiLanguage);
+            Assert.True(loadedDefault.CheckUpdatesOnStartup);
 
-            // v3 user changes should persist on reload
-            loaded.UiLanguage = "ru";
-            loaded.CheckUpdatesOnStartup = false;
-            loaded.Save(tmp);
+            // v2 explicitly disabling CheckUpdatesOnStartup preserves false
+            File.WriteAllText(tmpExplicit, """
+                {
+                  "SettingsVersion": 2,
+                  "UiLanguage": "ru",
+                  "CheckUpdatesOnStartup": false,
+                  "TrailStyle": "UnknownEnumValueFromFuture",
+                  "SliderBodyOpacity": 5.0
+                }
+                """);
 
-            var reloaded = AppSettings.Load(tmp);
-            Assert.Equal(3, reloaded.SettingsVersion);
+            var loadedExplicit = AppSettings.Load(tmpExplicit);
+            Assert.Equal(4, loadedExplicit.SettingsVersion);
+            Assert.Equal("ru", loadedExplicit.UiLanguage);
+            Assert.False(loadedExplicit.CheckUpdatesOnStartup);
+            Assert.Equal(CursorTrailStyle.OsuAuthentic, loadedExplicit.TrailStyle);
+            Assert.Equal(1f, loadedExplicit.SliderBodyOpacity, 3);
+
+            // v99 should not be downgraded and v3 changes should persist
+            File.WriteAllText(tmpFuture, """
+                {
+                  "SettingsVersion": 99,
+                  "UiLanguage": "ru"
+                }
+                """);
+            var loadedFuture = AppSettings.Load(tmpFuture);
+            Assert.Equal(99, loadedFuture.SettingsVersion);
+
+            loadedExplicit.Save(tmpExplicit);
+            var reloaded = AppSettings.Load(tmpExplicit);
+            Assert.Equal(4, reloaded.SettingsVersion);
             Assert.Equal("ru", reloaded.UiLanguage);
             Assert.False(reloaded.CheckUpdatesOnStartup);
         }
         finally
         {
-            if (File.Exists(tmp)) File.Delete(tmp);
+            if (File.Exists(tmpDefault)) File.Delete(tmpDefault);
+            if (File.Exists(tmpExplicit)) File.Delete(tmpExplicit);
+            if (File.Exists(tmpFuture)) File.Delete(tmpFuture);
         }
     }
 

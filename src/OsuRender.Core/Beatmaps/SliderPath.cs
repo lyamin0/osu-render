@@ -10,15 +10,28 @@ public sealed class SliderPath
     public IReadOnlyList<Vector2> Points => _calculatedPath;
     public double TotalLength => _cumulativeLength.Count > 0 ? _cumulativeLength[^1] : 0.0;
 
+    private const int MaxBezierOutputPoints = 8192;
+
     public void Calculate(CurveType curveType, IReadOnlyList<Vector2> controlPoints, double expectedDistance)
     {
         _calculatedPath.Clear();
         _cumulativeLength.Clear();
 
         if (controlPoints.Count == 0) return;
-        if (controlPoints.Count == 1)
+
+        // Filter non-finite coordinates defensively
+        var finitePts = new List<Vector2>(controlPoints.Count);
+        for (int i = 0; i < controlPoints.Count; i++)
         {
-            _calculatedPath.Add(controlPoints[0]);
+            var pt = controlPoints[i];
+            if (float.IsFinite(pt.X) && float.IsFinite(pt.Y))
+                finitePts.Add(pt);
+        }
+        if (finitePts.Count == 0) return;
+
+        if (finitePts.Count == 1)
+        {
+            _calculatedPath.Add(finitePts[0]);
             _cumulativeLength.Add(0.0);
             return;
         }
@@ -26,21 +39,24 @@ public sealed class SliderPath
         switch (curveType)
         {
             case CurveType.Linear:
-                BuildLinear(controlPoints);
+                BuildLinear(finitePts);
                 break;
             case CurveType.Perfect:
-                if (controlPoints.Count == 3 && TryBuildPerfectCircle(controlPoints[0], controlPoints[1], controlPoints[2]))
+                if (finitePts.Count == 3 && TryBuildPerfectCircle(finitePts[0], finitePts[1], finitePts[2]))
                     break;
-                BuildBezier(controlPoints);
+                BuildBezier(finitePts);
                 break;
             case CurveType.Catmull:
-                BuildCatmull(controlPoints);
+                BuildCatmull(finitePts);
                 break;
             case CurveType.Bezier:
             default:
-                BuildBezier(controlPoints);
+                BuildBezier(finitePts);
                 break;
         }
+
+        if (_calculatedPath.Count == 0)
+            _calculatedPath.Add(finitePts[0]);
 
         TrimAndComputeLengths(expectedDistance);
     }
@@ -63,11 +79,18 @@ public sealed class SliderPath
     public List<Vector2> GetPathRange(double startProgress, double endProgress)
     {
         var result = new List<Vector2>();
-        if (_calculatedPath.Count == 0) return result;
+        GetPathRange(startProgress, endProgress, result);
+        return result;
+    }
+
+    public void GetPathRange(double startProgress, double endProgress, List<Vector2> dst)
+    {
+        dst.Clear();
+        if (_calculatedPath.Count == 0) return;
         if (_calculatedPath.Count == 1 || TotalLength <= 0)
         {
-            result.Add(_calculatedPath[0]);
-            return result;
+            dst.Add(_calculatedPath[0]);
+            return;
         }
 
         double startD = Math.Clamp(startProgress, 0.0, 1.0) * TotalLength;
@@ -78,17 +101,15 @@ public sealed class SliderPath
         int i0 = IndexOfDistance(startD);
         int i1 = IndexOfDistance(endD);
 
-        result.Add(InterpolateAtIndex(i0, startD));
+        dst.Add(InterpolateAtIndex(i0, startD));
         for (int i = i0 + 1; i <= i1; i++)
         {
-            if (Vector2.DistanceSquared(_calculatedPath[i], result[^1]) > 1e-4f)
-                result.Add(_calculatedPath[i]);
+            if (Vector2.DistanceSquared(_calculatedPath[i], dst[^1]) > 1e-4f)
+                dst.Add(_calculatedPath[i]);
         }
         var endPt = InterpolateAtIndex(i1, endD);
-        if (Vector2.DistanceSquared(endPt, result[^1]) > 1e-4f)
-            result.Add(endPt);
-
-        return result;
+        if (Vector2.DistanceSquared(endPt, dst[^1]) > 1e-4f)
+            dst.Add(endPt);
     }
 
     private Vector2 InterpolateAtIndex(int idx, double d)
@@ -129,7 +150,11 @@ public sealed class SliderPath
             if (isBreak)
             {
                 int count = i - start + 1;
-                if (count == 2)
+                if (count == 1)
+                {
+                    AddPointIfDifferent(pts[start]);
+                }
+                else if (count == 2)
                 {
                     AddPointIfDifferent(pts[start]);
                     AddPointIfDifferent(pts[start + 1]);
@@ -145,27 +170,30 @@ public sealed class SliderPath
 
     private void ApproximateBezierSegment(IReadOnlyList<Vector2> pts, int offset, int count)
     {
-        // Adaptive subdivision using flatness test (osu!lazer style)
+        // Adaptive subdivision using flatness test with depth/point budget guard
         var control = new Vector2[count];
         for (int i = 0; i < count; i++)
             control[i] = pts[offset + i];
 
-        var toFlatten = new Stack<Vector2[]>();
+        var toFlatten = new Stack<(Vector2[] Buf, int Depth)>();
         var freeBuffers = new Stack<Vector2[]>();
-        toFlatten.Push(control);
+        toFlatten.Push((control, 0));
 
         var leftChild = new Vector2[count];
         var subdivisionBuffer1 = new Vector2[count];
-        var subdivisionBuffer2 = new Vector2[count * 2 - 1];
+        var subdivisionBuffer2 = new Vector2[count];
+        var subdivisionWorkBuf = new Vector2[count];
+        var mergedBuffer = new Vector2[count * 2 - 1];
 
         const float toleranceSq = 0.25f * 0.25f;
+        const int MaxDepth = 14;
 
         while (toFlatten.Count > 0)
         {
-            var parent = toFlatten.Pop();
-            if (IsFlatEnough(parent, toleranceSq))
+            var (parent, depth) = toFlatten.Pop();
+            if (_calculatedPath.Count >= MaxBezierOutputPoints || depth >= MaxDepth || IsFlatEnough(parent, toleranceSq))
             {
-                ApproximateBezierPiece(parent, subdivisionBuffer1, subdivisionBuffer2);
+                ApproximateBezierPiece(parent, leftChild, subdivisionBuffer2, subdivisionWorkBuf, mergedBuffer);
                 freeBuffers.Push(parent);
                 continue;
             }
@@ -174,8 +202,8 @@ public sealed class SliderPath
             SubdivideBezier(parent, leftChild, rightChild, subdivisionBuffer1);
             Array.Copy(leftChild, parent, count);
 
-            toFlatten.Push(rightChild);
-            toFlatten.Push(parent);
+            toFlatten.Push((rightChild, depth + 1));
+            toFlatten.Push((parent, depth + 1));
         }
 
         AddPointIfDifferent(pts[offset + count - 1]);
@@ -205,14 +233,12 @@ public sealed class SliderPath
         }
     }
 
-    private void ApproximateBezierPiece(Vector2[] cp, Vector2[] l, Vector2[] midpoints)
+    private void ApproximateBezierPiece(Vector2[] cp, Vector2[] l, Vector2[] r, Vector2[] workBuf, Vector2[] merged)
     {
         int count = cp.Length;
-        var r = midpoints;
-        SubdivideBezier(cp, l, r, new Vector2[count]);
+        SubdivideBezier(cp, l, r, workBuf);
 
         // Put left + right together
-        var merged = new Vector2[count * 2 - 1];
         for (int i = 0; i < count; i++)
             merged[i] = l[i];
         for (int i = 1; i < count; i++)
@@ -221,6 +247,7 @@ public sealed class SliderPath
         AddPointIfDifferent(cp[0]);
         for (int i = 1; i < count - 1; i++)
         {
+            if (_calculatedPath.Count >= MaxBezierOutputPoints) break;
             int idx = 2 * i;
             var p = 0.25f * (merged[idx - 1] + 2 * merged[idx] + merged[idx + 1]);
             AddPointIfDifferent(p);
@@ -229,33 +256,40 @@ public sealed class SliderPath
 
     private bool TryBuildPerfectCircle(Vector2 a, Vector2 b, Vector2 c)
     {
-        float aSq = (b - c).LengthSquared();
-        float bSq = (a - c).LengthSquared();
-        float cSq = (a - b).LengthSquared();
+        double ax = a.X, ay = a.Y;
+        double bx = b.X, by = b.Y;
+        double cx = c.X, cy = c.Y;
 
-        if (aSq < 1e-4f || bSq < 1e-4f || cSq < 1e-4f)
+        double aSq = (bx - cx) * (bx - cx) + (by - cy) * (by - cy);
+        double bSq = (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy);
+        double cSq = (ax - bx) * (ax - bx) + (ay - by) * (ay - by);
+
+        if (aSq < 1e-4 || bSq < 1e-4 || cSq < 1e-4)
             return false;
 
-        float s = aSq * (bSq + cSq - aSq);
-        float t = bSq * (aSq + cSq - bSq);
-        float u = cSq * (aSq + bSq - cSq);
-        float sum = s + t + u;
+        double s = aSq * (bSq + cSq - aSq);
+        double t = bSq * (aSq + cSq - bSq);
+        double u = cSq * (aSq + bSq - cSq);
+        double sum = s + t + u;
 
-        if (MathF.Abs(sum) < 1e-3f)
+        if (Math.Abs(sum) < 1e-3)
             return false;
 
-        Vector2 centre = (s * a + t * b + u * c) / sum;
-        Vector2 dA = a - centre;
-        Vector2 dB = b - centre;
-        Vector2 dC = c - centre;
+        double cenX = (s * ax + t * bx + u * cx) / sum;
+        double cenY = (s * ay + t * by + u * cy) / sum;
+        Vector2 centre = new((float)cenX, (float)cenY);
 
-        float r = dA.Length();
-        if (r > 100000f || r < 1e-3f)
+        double dax = ax - cenX, day = ay - cenY;
+        double dbx = bx - cenX, dby = by - cenY;
+        double dcx = cx - cenX, dcy = cy - cenY;
+
+        double r = Math.Sqrt(dax * dax + day * day);
+        if (r > 100000.0 || r < 1e-3)
             return false;
 
-        double thetaStart = Math.Atan2(dA.Y, dA.X);
-        double thetaMid = Math.Atan2(dB.Y, dB.X);
-        double thetaEnd = Math.Atan2(dC.Y, dC.X);
+        double thetaStart = Math.Atan2(day, dax);
+        double thetaMid = Math.Atan2(dby, dbx);
+        double thetaEnd = Math.Atan2(dcy, dcx);
 
         while (thetaMid < thetaStart)
             thetaMid += 2 * Math.PI;
@@ -279,7 +313,7 @@ public sealed class SliderPath
         {
             double fract = (double)i / (amountPoints - 1);
             double theta = thetaStart + dir * fract * thetaRange;
-            Vector2 p = centre + new Vector2((float)Math.Cos(theta), (float)Math.Sin(theta)) * r;
+            Vector2 p = centre + new Vector2((float)(Math.Cos(theta) * r), (float)(Math.Sin(theta) * r));
             AddPointIfDifferent(p);
         }
 
@@ -337,8 +371,15 @@ public sealed class SliderPath
             _cumulativeLength.Add(total);
         }
 
-        if (expectedDistance <= 0)
+        if (expectedDistance <= 0 || !double.IsFinite(expectedDistance))
+        {
+            var start = _calculatedPath[0];
+            _calculatedPath.Clear();
+            _calculatedPath.Add(start);
+            _cumulativeLength.Clear();
+            _cumulativeLength.Add(0.0);
             return;
+        }
 
         if (total < expectedDistance && _calculatedPath.Count >= 2)
         {

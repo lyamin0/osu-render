@@ -46,9 +46,9 @@ public sealed class TimingPoint
     public bool Kiai => (Effects & 1) != 0;
 
     /// <summary>
-    /// Effective slider velocity multiplier (1.0 for uninherited red lines, -100/BeatLength clamped to [0.1, 10] for inherited green lines).
+    /// Effective slider velocity multiplier (1.0 for uninherited red lines or non-negative/non-finite green lines, -100/BeatLength clamped to [0.1, 10] otherwise).
     /// </summary>
-    public double SliderVelocity => Uninherited
+    public double SliderVelocity => (Uninherited || !double.IsFinite(BeatLength) || BeatLength >= 0)
         ? 1.0
         : Math.Clamp(-100.0 / Math.Min(-10.0, Math.Max(-1000.0, BeatLength)), 0.1, 10.0);
 }
@@ -68,6 +68,7 @@ public abstract class HitObject
 {
     public float X { get; set; }
     public float Y { get; set; }
+    public float? OriginalY { get; set; }
     public Vector2 Position => new(X, Y);
     public double Time { get; set; }
     public HitSoundFlags HitSound { get; set; }
@@ -104,12 +105,14 @@ public sealed class Slider : HitObject
 {
     public CurveType CurveType { get; set; }
     public List<Vector2> ControlPoints { get; set; } = new();
+    public List<Vector2>? OriginalControlPoints { get; set; }
     public int Repeats { get; set; } = 1; // Slides/spans count (1 = no repeat, 2 = 1 repeat, etc.)
     public double PixelLength { get; set; }
     public List<HitSoundFlags> EdgeSounds { get; set; } = new();
     public List<(SampleSet Normal, SampleSet Addition)> EdgeSets { get; set; } = new();
 
     public SliderPath Path { get; set; } = new();
+    public Vector2 EndPosition => (Repeats % 2 == 0) ? Path.PositionAt(0.0) : Path.PositionAt(1.0);
     public double SpanDuration { get; set; }
     public double TotalDuration => SpanDuration * Repeats;
     public override double EndTime => Time + TotalDuration;
@@ -184,6 +187,8 @@ public sealed class Beatmap
     public string Md5Hash { get; set; } = string.Empty;
     public string FilePath { get; set; } = string.Empty;
     public string DirectoryPath { get; set; } = string.Empty;
+    public bool HasAppliedMods { get; set; }
+    public Mods AppliedMods { get; set; }
 
     public int MaxCombo
     {

@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
+using System.Threading.Channels;
 using Silk.NET.OpenGL;
 using OsuRender.App.Graphics;
 using OsuRender.App.Scene;
@@ -10,26 +13,66 @@ namespace OsuRender.App.Export;
 public sealed class VideoExporter : IDisposable
 {
     private const int PboCount = 3;
+    private const int PipeBufferPoolSize = 4;
+
+    private static readonly ConcurrentDictionary<string, bool> EncoderProbeCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private const string AccumVert = """
+        #version 330 core
+        out vec2 vUv;
+        void main() {
+            vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+            vUv = pos * 0.5 + 0.5;
+            gl_Position = vec4(pos, 0.0, 1.0);
+        }
+        """;
+
+    private const string AccumFrag = """
+        #version 330 core
+        in vec2 vUv;
+        uniform sampler2D uTex;
+        uniform float uWeight;
+        out vec4 FragColor;
+        void main() {
+            vec3 c = texture(uTex, vUv).rgb;
+            FragColor = vec4(c * uWeight, 1.0);
+        }
+        """;
 
     private readonly GL _gl;
     private readonly PlayfieldScene _scene;
-    private readonly GlFramebuffer _fbo;
+    private GlFramebuffer? _fbo;
+    private GlFramebuffer? _accumFbo;
+    private GlShader? _accumShader;
+    private uint _accumVao;
+    private readonly int _motionBlurSamples;
     private readonly uint[] _pbos = new uint[PboCount];
-    private readonly byte[] _frameBuffer;
-    private readonly Process _ffmpeg;
-    private readonly Stream _ffmpegStdin;
+    private bool _pbosAllocated;
+    private readonly int _byteSize;
+    private readonly Channel<byte[]> _freeBuffers;
+    private readonly Channel<byte[]> _writeChannel;
+    private Task? _writerTask;
+    private Task? _finishTask;
+    private bool _finalizing;
+    private volatile Exception? _writerError;
+    private Process? _ffmpeg;
+    private Stream? _ffmpegStdin;
     private readonly string _tempWavPath;
-    private readonly Task<string> _stderrTask;
+    private Task<string>? _stderrTask;
 
     public int Width { get; }
     public int Height { get; }
     public int Fps { get; }
+    public int MotionBlurSamples => _motionBlurSamples;
     public string OutputPath { get; }
     public string CodecUsed { get; }
     public int TotalFrames { get; }
     public int CurrentFrame { get; private set; }
-    public bool IsCompleted { get; private set; }
-    public bool IsCancelled { get; private set; }
+
+    private volatile bool _isCompleted;
+    private volatile bool _isCancelled;
+    public bool IsCompleted => _isCompleted;
+    public bool IsCancelled => _isCancelled;
     public string? ErrorMessage { get; private set; }
     public string FfmpegLog { get; private set; } = string.Empty;
 
@@ -43,38 +86,68 @@ public sealed class VideoExporter : IDisposable
     public double RenderFps => ElapsedSeconds > 0.05 ? CurrentFrame / ElapsedSeconds : 0.0;
     public double EtaSeconds => RenderFps > 0.1 ? (TotalFrames - CurrentFrame) / RenderFps : 0.0;
 
-    public static bool ProbeNvenc(string codec = "h264_nvenc")
+    public static bool ProbeNvenc(string codec = "h264_nvenc") => ProbeEncoder(codec);
+
+    public static bool ProbeEncoder(string codec)
     {
-        try
+        if (string.Equals(codec, "libx264", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return EncoderProbeCache.GetOrAdd(codec, static c =>
         {
-            var psi = new ProcessStartInfo(FfmpegHelper.FindFfmpeg())
+            try
             {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            psi.ArgumentList.Add("-v");
-            psi.ArgumentList.Add("error");
-            psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("lavfi");
-            psi.ArgumentList.Add("-i");
-            psi.ArgumentList.Add("color=black:s=256x256:d=0.1");
-            psi.ArgumentList.Add("-c:v");
-            psi.ArgumentList.Add(codec);
-            psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("null");
-            psi.ArgumentList.Add("-");
-            using var proc = Process.Start(psi);
-            if (proc == null) return false;
-            proc.WaitForExit(8000);
-            return proc.ExitCode == 0;
-        }
-        catch
-        {
-            return false;
-        }
+                var psi = new ProcessStartInfo(FfmpegHelper.FindFfmpeg())
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("-v");
+                psi.ArgumentList.Add("error");
+                psi.ArgumentList.Add("-f");
+                psi.ArgumentList.Add("lavfi");
+                psi.ArgumentList.Add("-i");
+                psi.ArgumentList.Add("color=black:s=256x256:d=0.1");
+                psi.ArgumentList.Add("-c:v");
+                psi.ArgumentList.Add(c);
+                psi.ArgumentList.Add("-f");
+                psi.ArgumentList.Add("null");
+                psi.ArgumentList.Add("-");
+                using var proc = Process.Start(psi);
+                if (proc == null) return false;
+                var outTask = proc.StandardOutput.ReadToEndAsync();
+                var errTask = proc.StandardError.ReadToEndAsync();
+                if (!proc.WaitForExit(8000))
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    return false;
+                }
+                Task.WaitAll(new Task[] { outTask, errTask }, 1000);
+                return proc.ExitCode == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        });
     }
+
+    public static string ResolveCodec(VideoCodecType choice) => choice switch
+    {
+        VideoCodecType.H264Nvenc => ProbeEncoder("h264_nvenc") ? "h264_nvenc" : "libx264",
+        VideoCodecType.HevcNvenc => ProbeEncoder("hevc_nvenc") ? "hevc_nvenc" : "libx264",
+        VideoCodecType.H264Amf => ProbeEncoder("h264_amf") ? "h264_amf" : "libx264",
+        VideoCodecType.HevcAmf => ProbeEncoder("hevc_amf") ? "hevc_amf" : "libx264",
+        VideoCodecType.H264Qsv => ProbeEncoder("h264_qsv") ? "h264_qsv" : "libx264",
+        VideoCodecType.HevcQsv => ProbeEncoder("hevc_qsv") ? "hevc_qsv" : "libx264",
+        VideoCodecType.LibX264 => "libx264",
+        _ => ProbeEncoder("h264_nvenc") ? "h264_nvenc"
+           : ProbeEncoder("h264_amf") ? "h264_amf"
+           : ProbeEncoder("h264_qsv") ? "h264_qsv"
+           : "libx264"
+    };
 
     public unsafe VideoExporter(
         GL gl,
@@ -87,13 +160,17 @@ public sealed class VideoExporter : IDisposable
         int quality,
         string outputPath,
         double? maxDurationRealSec = null,
-        double startOffsetRealSec = 0.0)
+        double startOffsetRealSec = 0.0,
+        string? preWrittenWavPath = null,
+        string? preResolvedCodec = null,
+        int motionBlurSamples = 1)
     {
         _gl = gl;
         _scene = scene;
         Width = Math.Max(2, width & ~1);
         Height = Math.Max(2, height & ~1);
         Fps = Math.Clamp(fps, 1, 480);
+        _motionBlurSamples = motionBlurSamples is 2 or 4 or 8 ? motionBlurSamples : 1;
         OutputPath = outputPath;
 
         string? outDir = Path.GetDirectoryName(outputPath);
@@ -108,112 +185,239 @@ public sealed class VideoExporter : IDisposable
         _startBeatmapMs = audio.StartBeatmapMs + startOffsetRealSec * 1000.0 * audio.ClockRate;
         _stepBeatmapMs = (1000.0 / Fps) * audio.ClockRate;
 
-        // Write temp audio WAV
-        _tempWavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
-        audio.WriteWav(_tempWavPath);
-
-        // Select codec
-        CodecUsed = ResolveCodec(codecChoice);
-
-        _fbo = new GlFramebuffer(gl, Width, Height, samples: 4, withDepth: false);
-        int byteSize = Width * Height * 4;
-        _frameBuffer = new byte[byteSize];
-
-        _gl.GenBuffers(PboCount, _pbos);
-        for (int i = 0; i < PboCount; i++)
+        _tempWavPath = preWrittenWavPath ?? Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
+        _byteSize = Width * Height * 4;
+        _freeBuffers = Channel.CreateBounded<byte[]>(PipeBufferPoolSize);
+        _writeChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(PipeBufferPoolSize)
         {
-            _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[i]);
-            _gl.BufferData(BufferTargetARB.PixelPackBuffer, (nuint)byteSize, null, BufferUsageARB.StreamRead);
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait
+        });
+
+        CodecUsed = string.IsNullOrEmpty(preResolvedCodec) ? ResolveCodec(codecChoice) : preResolvedCodec;
+
+        try
+        {
+            if (preWrittenWavPath == null)
+                audio.WriteWav(_tempWavPath);
+
+            _fbo = new GlFramebuffer(gl, Width, Height, samples: 4, withDepth: false, withFlipTarget: true);
+            if (_motionBlurSamples > 1)
+            {
+                _accumFbo = new GlFramebuffer(gl, Width, Height, samples: 0, withDepth: false, colorFormat: InternalFormat.Rgba16f, withFlipTarget: false);
+                _accumShader = new GlShader(gl, AccumVert, AccumFrag);
+                _accumVao = _gl.GenVertexArray();
+            }
+            for (int i = 0; i < PipeBufferPoolSize; i++)
+                _freeBuffers.Writer.TryWrite(new byte[_byteSize]);
+
+            _gl.GenBuffers(PboCount, _pbos);
+            _pbosAllocated = true;
+            for (int i = 0; i < PboCount; i++)
+            {
+                _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[i]);
+                _gl.BufferData(BufferTargetARB.PixelPackBuffer, (nuint)_byteSize, null, BufferUsageARB.StreamRead);
+            }
+            _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
+
+            // Launch FFmpeg expecting GPU-flipped BGRA frames (zero CPU vflip)
+            var psi = new ProcessStartInfo(FfmpegHelper.FindFfmpeg())
+            {
+                RedirectStandardInput = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            psi.ArgumentList.Add("-y");
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add("rawvideo");
+            psi.ArgumentList.Add("-pixel_format");
+            psi.ArgumentList.Add("bgra");
+            psi.ArgumentList.Add("-video_size");
+            psi.ArgumentList.Add($"{Width}x{Height}");
+            psi.ArgumentList.Add("-framerate");
+            psi.ArgumentList.Add(Fps.ToString());
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add("-");
+            if (startOffsetRealSec > 0.0)
+            {
+                psi.ArgumentList.Add("-ss");
+                psi.ArgumentList.Add(startOffsetRealSec.ToString(CultureInfo.InvariantCulture));
+            }
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(_tempWavPath);
+            psi.ArgumentList.Add("-vf");
+            psi.ArgumentList.Add("scale=out_color_matrix=bt709:out_range=tv");
+            psi.ArgumentList.Add("-color_primaries");
+            psi.ArgumentList.Add("bt709");
+            psi.ArgumentList.Add("-color_trc");
+            psi.ArgumentList.Add("bt709");
+            psi.ArgumentList.Add("-colorspace");
+            psi.ArgumentList.Add("bt709");
+            psi.ArgumentList.Add("-color_range");
+            psi.ArgumentList.Add("tv");
+
+            int clampedQ = Math.Clamp(quality, 10, 40);
+            if (CodecUsed is "h264_nvenc" or "hevc_nvenc")
+            {
+                psi.ArgumentList.Add("-c:v");
+                psi.ArgumentList.Add(CodecUsed);
+                psi.ArgumentList.Add("-preset");
+                psi.ArgumentList.Add("p5");
+                psi.ArgumentList.Add("-rc");
+                psi.ArgumentList.Add("vbr");
+                psi.ArgumentList.Add("-cq");
+                psi.ArgumentList.Add(clampedQ.ToString());
+                psi.ArgumentList.Add("-b:v");
+                psi.ArgumentList.Add("0");
+                if (CodecUsed == "hevc_nvenc")
+                {
+                    psi.ArgumentList.Add("-tag:v");
+                    psi.ArgumentList.Add("hvc1");
+                }
+            }
+            else if (CodecUsed is "h264_amf" or "hevc_amf")
+            {
+                string qStr = clampedQ.ToString();
+                psi.ArgumentList.Add("-c:v");
+                psi.ArgumentList.Add(CodecUsed);
+                psi.ArgumentList.Add("-quality");
+                psi.ArgumentList.Add("balanced");
+                psi.ArgumentList.Add("-rc");
+                psi.ArgumentList.Add("cqp");
+                psi.ArgumentList.Add("-qp_i");
+                psi.ArgumentList.Add(qStr);
+                psi.ArgumentList.Add("-qp_p");
+                psi.ArgumentList.Add(qStr);
+                if (CodecUsed == "h264_amf")
+                {
+                    psi.ArgumentList.Add("-qp_b");
+                    psi.ArgumentList.Add(qStr);
+                }
+                else
+                {
+                    psi.ArgumentList.Add("-tag:v");
+                    psi.ArgumentList.Add("hvc1");
+                }
+            }
+            else if (CodecUsed is "h264_qsv" or "hevc_qsv")
+            {
+                psi.ArgumentList.Add("-c:v");
+                psi.ArgumentList.Add(CodecUsed);
+                psi.ArgumentList.Add("-preset");
+                psi.ArgumentList.Add("medium");
+                psi.ArgumentList.Add("-global_quality");
+                psi.ArgumentList.Add(clampedQ.ToString());
+                if (CodecUsed == "hevc_qsv")
+                {
+                    psi.ArgumentList.Add("-tag:v");
+                    psi.ArgumentList.Add("hvc1");
+                }
+            }
+            else
+            {
+                psi.ArgumentList.Add("-c:v");
+                psi.ArgumentList.Add("libx264");
+                psi.ArgumentList.Add("-preset");
+                psi.ArgumentList.Add("veryfast");
+                psi.ArgumentList.Add("-crf");
+                psi.ArgumentList.Add(clampedQ.ToString());
+            }
+
+            psi.ArgumentList.Add("-pix_fmt");
+            psi.ArgumentList.Add("yuv420p");
+            psi.ArgumentList.Add("-c:a");
+            psi.ArgumentList.Add("aac");
+            psi.ArgumentList.Add("-b:a");
+            psi.ArgumentList.Add("256k");
+            psi.ArgumentList.Add("-shortest");
+            psi.ArgumentList.Add("-movflags");
+            psi.ArgumentList.Add("+faststart");
+            psi.ArgumentList.Add(outputPath);
+
+            _ffmpeg = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start ffmpeg.exe");
+            _ffmpegStdin = _ffmpeg.StandardInput.BaseStream;
+            _stderrTask = _ffmpeg.StandardError.ReadToEndAsync();
+            _ = _ffmpeg.StandardOutput.ReadToEndAsync();
+            _writerTask = Task.Run(PipeWriterLoop);
         }
-        _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
-
-        // Launch FFmpeg
-        var psi = new ProcessStartInfo(FfmpegHelper.FindFfmpeg())
+        catch
         {
-            RedirectStandardInput = true,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        psi.ArgumentList.Add("-y");
-        psi.ArgumentList.Add("-f");
-        psi.ArgumentList.Add("rawvideo");
-        psi.ArgumentList.Add("-pixel_format");
-        psi.ArgumentList.Add("rgba");
-        psi.ArgumentList.Add("-video_size");
-        psi.ArgumentList.Add($"{Width}x{Height}");
-        psi.ArgumentList.Add("-framerate");
-        psi.ArgumentList.Add(Fps.ToString());
-        psi.ArgumentList.Add("-i");
-        psi.ArgumentList.Add("-");
-        psi.ArgumentList.Add("-i");
-        psi.ArgumentList.Add(_tempWavPath);
-        psi.ArgumentList.Add("-vf");
-        psi.ArgumentList.Add("vflip");
-
-        if (CodecUsed is "h264_nvenc" or "hevc_nvenc")
-        {
-            psi.ArgumentList.Add("-c:v");
-            psi.ArgumentList.Add(CodecUsed);
-            psi.ArgumentList.Add("-preset");
-            psi.ArgumentList.Add("p5");
-            psi.ArgumentList.Add("-rc");
-            psi.ArgumentList.Add("vbr");
-            psi.ArgumentList.Add("-cq");
-            psi.ArgumentList.Add(Math.Clamp(quality, 10, 40).ToString());
+            Dispose();
+            throw;
         }
-        else
-        {
-            psi.ArgumentList.Add("-c:v");
-            psi.ArgumentList.Add("libx264");
-            psi.ArgumentList.Add("-preset");
-            psi.ArgumentList.Add("veryfast");
-            psi.ArgumentList.Add("-crf");
-            psi.ArgumentList.Add(Math.Clamp(quality, 10, 40).ToString());
-        }
-
-        psi.ArgumentList.Add("-pix_fmt");
-        psi.ArgumentList.Add("yuv420p");
-        psi.ArgumentList.Add("-c:a");
-        psi.ArgumentList.Add("aac");
-        psi.ArgumentList.Add("-b:a");
-        psi.ArgumentList.Add("192k");
-        psi.ArgumentList.Add("-shortest");
-        psi.ArgumentList.Add("-movflags");
-        psi.ArgumentList.Add("+faststart");
-        psi.ArgumentList.Add(outputPath);
-
-        _ffmpeg = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start ffmpeg.exe");
-        _ffmpegStdin = _ffmpeg.StandardInput.BaseStream;
-        _stderrTask = _ffmpeg.StandardError.ReadToEndAsync();
-        _ = _ffmpeg.StandardOutput.ReadToEndAsync();
     }
 
-    private static string ResolveCodec(VideoCodecType choice) => choice switch
+    private void PipeWriterLoop()
     {
-        VideoCodecType.H264Nvenc => ProbeNvenc("h264_nvenc") ? "h264_nvenc" : "libx264",
-        VideoCodecType.HevcNvenc => ProbeNvenc("hevc_nvenc") ? "hevc_nvenc" : "libx264",
-        VideoCodecType.LibX264 => "libx264",
-        _ => ProbeNvenc("h264_nvenc") ? "h264_nvenc" : "libx264"
-    };
+        try
+        {
+            var reader = _writeChannel.Reader;
+            while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            {
+                while (reader.TryRead(out var buf))
+                {
+                    if (_isCancelled)
+                    {
+                        _freeBuffers.Writer.TryWrite(buf);
+                        continue;
+                    }
+                    _ffmpegStdin!.Write(buf, 0, buf.Length);
+                    _freeBuffers.Writer.TryWrite(buf);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_isCancelled)
+                _writerError = ex;
+            _freeBuffers.Writer.TryComplete();
+            _writeChannel.Writer.TryComplete();
+        }
+    }
 
-    public void StepBatch(double maxSliceMs)
+    public void StepBatch(double maxSliceMs) => StepBatchInternal(maxSliceMs, waitForFinish: false);
+
+    public void RunToCompletion() => StepBatchInternal(double.MaxValue, waitForFinish: true);
+
+    private void StepBatchInternal(double maxSliceMs, bool waitForFinish)
     {
-        if (IsCompleted || IsCancelled) return;
+        if (_isCompleted || _isCancelled) return;
         var sliceTimer = Stopwatch.StartNew();
 
         try
         {
-            while (CurrentFrame < TotalFrames)
+            if (_writerError != null)
+                throw new IOException(_writerError.Message, _writerError);
+
+            if (!_finalizing)
             {
-                StepSingleFrame();
-                if (sliceTimer.Elapsed.TotalMilliseconds >= maxSliceMs)
-                    return;
+                while (CurrentFrame < TotalFrames)
+                {
+                    StepSingleFrame();
+                    if (_writerError != null)
+                        throw new IOException(_writerError.Message, _writerError);
+                    if (sliceTimer.Elapsed.TotalMilliseconds >= maxSliceMs)
+                        return;
+                }
+
+                // Drain remaining PBOs in flight on the GL thread and hand finalization to background task
+                int remaining = Math.Min(PboCount - 1, TotalFrames);
+                int startDrain = TotalFrames - remaining;
+                for (int i = 0; i < remaining; i++)
+                    DrainPbo((startDrain + i) % PboCount);
+                _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
+
+                _writeChannel.Writer.TryComplete();
+                _finalizing = true;
+                _finishTask = Task.Run(CompleteFfmpegAsync);
             }
 
-            FinishInternal();
+            if (waitForFinish && _finishTask != null)
+                _finishTask.GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -222,21 +426,53 @@ public sealed class VideoExporter : IDisposable
         }
     }
 
-    public void RunToCompletion()
-    {
-        StepBatch(double.MaxValue);
-    }
-
     private unsafe void StepSingleFrame()
     {
         double beatmapTimeMs = _startBeatmapMs + CurrentFrame * _stepBeatmapMs;
-        _scene.Draw(beatmapTimeMs, _fbo.Fbo, Width, Height);
-        _fbo.Resolve();
+        if (_motionBlurSamples <= 1)
+        {
+            _scene.Draw(beatmapTimeMs, _fbo!.Fbo, Width, Height);
+            _fbo.Resolve(flipY: true);
+        }
+        else
+        {
+            _accumFbo!.Bind();
+            _gl.Disable(EnableCap.ScissorTest);
+            _gl.Disable(EnableCap.DepthTest);
+            _gl.ClearColor(0f, 0f, 0f, 0f);
+            _gl.Clear(ClearBufferMask.ColorBufferBit);
+
+            float weight = 1f / _motionBlurSamples;
+            for (int s = 0; s < _motionBlurSamples; s++)
+            {
+                double subTime = beatmapTimeMs + (s / (double)_motionBlurSamples) * _stepBeatmapMs;
+                _scene.Draw(subTime, _fbo!.Fbo, Width, Height);
+                _fbo.Resolve(flipY: false);
+
+                _accumFbo.Bind();
+                _gl.Enable(EnableCap.Blend);
+                _gl.BlendEquation(BlendEquationModeEXT.FuncAdd);
+                _gl.BlendFunc(BlendingFactor.One, BlendingFactor.One);
+
+                _accumShader!.Use();
+                _gl.ActiveTexture(TextureUnit.Texture0);
+                _gl.BindTexture(TextureTarget.Texture2D, _fbo.ColorTexture);
+                _accumShader.SetInt("uTex", 0);
+                _accumShader.SetFloat("uWeight", weight);
+
+                _gl.BindVertexArray(_accumVao);
+                _gl.DrawArrays(PrimitiveType.Triangles, 0, 3);
+                _gl.BindVertexArray(0);
+            }
+
+            _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+            _fbo!.BlitFrom(_accumFbo.Fbo, flipY: true);
+        }
 
         int pboIdx = CurrentFrame % PboCount;
         _gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _fbo.ReadbackFbo);
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[pboIdx]);
-        _gl.ReadPixels(0, 0, (uint)Width, (uint)Height, PixelFormat.Rgba, PixelType.UnsignedByte, null);
+        _gl.ReadPixels(0, 0, (uint)Width, (uint)Height, PixelFormat.Bgra, PixelType.UnsignedByte, null);
 
         if (CurrentFrame >= PboCount - 1)
         {
@@ -251,55 +487,99 @@ public sealed class VideoExporter : IDisposable
 
     private unsafe void DrainPbo(int pboIdx)
     {
+        if (!_freeBuffers.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            return;
+        if (!_freeBuffers.Reader.TryRead(out var buf))
+            return;
+
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[pboIdx]);
         void* ptr = _gl.MapBuffer(BufferTargetARB.PixelPackBuffer, BufferAccessARB.ReadOnly);
-        if (ptr != null)
+        if (ptr == null)
         {
-            fixed (byte* dst = _frameBuffer)
-            {
-                System.Buffer.MemoryCopy(ptr, dst, _frameBuffer.Length, _frameBuffer.Length);
-            }
-            _gl.UnmapBuffer(BufferTargetARB.PixelPackBuffer);
-            _ffmpegStdin.Write(_frameBuffer, 0, _frameBuffer.Length);
+            _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
+            _freeBuffers.Writer.TryWrite(buf);
+            throw new InvalidOperationException("Failed to map OpenGL pixel pack buffer.");
         }
+
+        fixed (byte* dst = buf)
+        {
+            System.Buffer.MemoryCopy(ptr, dst, _byteSize, _byteSize);
+        }
+        _gl.UnmapBuffer(BufferTargetARB.PixelPackBuffer);
+
+        if (_writerError != null)
+        {
+            _freeBuffers.Writer.TryWrite(buf);
+            throw new IOException(_writerError.Message, _writerError);
+        }
+
+        _writeChannel.Writer.WriteAsync(buf).AsTask().GetAwaiter().GetResult();
     }
 
-    private void FinishInternal()
+    private void CompleteFfmpegAsync()
     {
-        // Drain remaining PBOs in flight
-        int remaining = Math.Min(PboCount - 1, TotalFrames);
-        int startDrain = TotalFrames - remaining;
-        for (int i = 0; i < remaining; i++)
+        try
         {
-            DrainPbo((startDrain + i) % PboCount);
+            _writerTask?.GetAwaiter().GetResult();
+            if (_writerError != null)
+            {
+                ErrorMessage = _writerError.Message;
+                _isCancelled = true;
+                return;
+            }
+
+            if (_isCancelled) return;
+
+            _ffmpegStdin!.Flush();
+            _ffmpegStdin.Close();
+            _ffmpeg!.WaitForExit();
+            if (_stderrTask != null)
+                FfmpegLog = _stderrTask.GetAwaiter().GetResult();
+
+            if (_ffmpeg.ExitCode != 0 && string.IsNullOrEmpty(ErrorMessage))
+                ErrorMessage = $"FFmpeg exited with code {_ffmpeg.ExitCode}";
+            _isCompleted = true;
         }
-        _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
-
-        _ffmpegStdin.Flush();
-        _ffmpegStdin.Close();
-        _ffmpeg.WaitForExit();
-        FfmpegLog = _stderrTask.GetAwaiter().GetResult();
-
-        if (_ffmpeg.ExitCode != 0)
+        catch (Exception ex)
         {
-            ErrorMessage = $"FFmpeg exited with code {_ffmpeg.ExitCode}";
+            if (!_isCancelled)
+                ErrorMessage = ex.Message;
+            _isCompleted = true;
         }
-        IsCompleted = true;
-        _stopwatch.Stop();
+        finally
+        {
+            _stopwatch.Stop();
+        }
     }
 
     public void Cancel()
     {
-        if (IsCancelled || IsCompleted) return;
-        IsCancelled = true;
+        if (_isCancelled || _isCompleted) return;
+        _isCancelled = true;
+        _writeChannel.Writer.TryComplete();
+        _freeBuffers.Writer.TryComplete();
+
         try
         {
-            if (!_ffmpeg.HasExited)
+            if (_ffmpeg != null)
             {
-                _ffmpeg.Kill(entireProcessTree: true);
+                if (!_ffmpeg.HasExited)
+                    _ffmpeg.Kill(entireProcessTree: true);
+                _ffmpeg.WaitForExit(3000);
             }
         }
         catch { }
+
+        try { _writerTask?.Wait(1500); } catch { }
+        try { _finishTask?.Wait(1500); } catch { }
+
+        try
+        {
+            if (_stderrTask != null && Task.WhenAny(_stderrTask, Task.Delay(1500)).GetAwaiter().GetResult() == _stderrTask)
+                FfmpegLog = _stderrTask.GetAwaiter().GetResult();
+        }
+        catch { }
+
         _stopwatch.Stop();
     }
 
@@ -307,12 +587,25 @@ public sealed class VideoExporter : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        if (!IsCompleted && !IsCancelled) Cancel();
+        if (!_isCompleted && !_isCancelled) Cancel();
+
+        _writeChannel.Writer.TryComplete();
+        _freeBuffers.Writer.TryComplete();
+        try { _writerTask?.Wait(1500); } catch { }
+        try { _finishTask?.Wait(1500); } catch { }
 
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
-        _gl.DeleteBuffers(_pbos);
-        _fbo.Dispose();
-        _ffmpeg.Dispose();
+        if (_pbosAllocated)
+            _gl.DeleteBuffers(_pbos);
+        if (_accumVao != 0)
+        {
+            _gl.DeleteVertexArray(_accumVao);
+            _accumVao = 0;
+        }
+        _accumShader?.Dispose();
+        _accumFbo?.Dispose();
+        _fbo?.Dispose();
+        _ffmpeg?.Dispose();
 
         try
         {

@@ -11,12 +11,13 @@ public static class SkinLoader
         "hitcircle", "hitcircleoverlay", "approachcircle",
         "sliderstartcircle", "sliderstartcircleoverlay",
         "sliderendcircle", "sliderendcircleoverlay",
-        "sliderfollowcircle", "sliderscorepoint", "reversearrow",
-        "followpoint",
-        "cursor", "cursormiddle", "cursortrail",
+        "sliderscorepoint", "reversearrow",
+        "lighting",
+        "cursor", "cursormiddle", "cursortrail", "cursor-ripple", "cursor-smoke",
         "spinner-circle", "spinner-approachcircle", "spinner-background",
         "spinner-top", "spinner-middle", "spinner-middle2", "spinner-bottom",
-        "scorebar-bg", "scorebar-colour", "scorebar-ki", "scorebar-kidanger", "scorebar-kidanger2",
+        "spinner-glow", "spinner-metre", "spinner-clear", "spinner-spin",
+        "scorebar-bg", "scorebar-ki", "scorebar-kidanger", "scorebar-kidanger2",
         "ranking-S", "ranking-SH", "ranking-X", "ranking-XH", "ranking-A", "ranking-B", "ranking-C", "ranking-D",
         "ranking-S-small", "ranking-SH-small", "ranking-X-small", "ranking-XH-small",
         "ranking-A-small", "ranking-B-small", "ranking-C-small", "ranking-D-small",
@@ -24,7 +25,10 @@ public static class SkinLoader
         "selection-mod-easy", "selection-mod-nofail", "selection-mod-halftime",
         "selection-mod-hardrock", "selection-mod-suddendeath", "selection-mod-perfect",
         "selection-mod-doubletime", "selection-mod-nightcore", "selection-mod-hidden",
-        "selection-mod-flashlight", "selection-mod-spunout"
+        "selection-mod-flashlight", "selection-mod-spunout",
+        "selection-mod-relax", "selection-mod-relax2", "selection-mod-autoplay",
+        "selection-mod-cinema", "selection-mod-target", "selection-mod-scorev2",
+        "selection-mod-touchdevice"
     };
 
     private static readonly string[] AnimatedElements =
@@ -42,7 +46,7 @@ public static class SkinLoader
 
         if (!string.IsNullOrEmpty(skinDirectory) && Directory.Exists(skinDirectory))
         {
-            skinFiles = IndexPngFiles(skinDirectory);
+            skinFiles = IndexImageFiles(skinDirectory);
             string? iniPath = FindFileIgnoreCase(skinDirectory, "skin.ini");
             if (iniPath != null)
                 ParseSkinIni(iniPath, config);
@@ -52,7 +56,7 @@ public static class SkinLoader
 
         if (useBeatmapSkin && !string.IsNullOrEmpty(beatmapDirectory) && Directory.Exists(beatmapDirectory))
         {
-            mapFiles = IndexPngFiles(beatmapDirectory);
+            mapFiles = IndexImageFiles(beatmapDirectory);
         }
 
         var skin = new SkinData
@@ -135,21 +139,38 @@ public static class SkinLoader
         Dictionary<string, string>? skinFiles,
         bool tryWithoutDash = false)
     {
+        if (mapFiles != null)
+        {
+            var fromMap = LoadAnimationFramesFromIndex(baseName, mapFiles, tryWithoutDash);
+            if (fromMap.Length > 0)
+                return fromMap;
+        }
+        return skinFiles != null
+            ? LoadAnimationFramesFromIndex(baseName, skinFiles, tryWithoutDash)
+            : Array.Empty<SkinImage>();
+    }
+
+    private static SkinImage[] LoadAnimationFramesFromIndex(
+        string baseName,
+        Dictionary<string, string> index,
+        bool tryWithoutDash)
+    {
+        const int maxSafetyFrames = 4096;
         var list = new List<SkinImage>();
-        for (int i = 0; i < 200; i++)
+        for (int i = 0; i < maxSafetyFrames; i++)
         {
             string name = tryWithoutDash ? $"{baseName}{i}" : $"{baseName}-{i}";
-            if (!TryLoadImage(name, mapFiles, skinFiles, out var img))
+            if (!TryLoadFromIndex(name, index, out var img))
             {
                 if (i == 0 && !tryWithoutDash)
                 {
                     // Check without dash as fallback (e.g. sliderb0)
-                    if (TryLoadImage($"{baseName}0", mapFiles, skinFiles, out var img0))
+                    if (TryLoadFromIndex($"{baseName}0", index, out var img0))
                     {
                         list.Add(img0!);
-                        for (int j = 1; j < 200; j++)
+                        for (int j = 1; j < maxSafetyFrames; j++)
                         {
-                            if (TryLoadImage($"{baseName}{j}", mapFiles, skinFiles, out var imgJ))
+                            if (TryLoadFromIndex($"{baseName}{j}", index, out var imgJ))
                                 list.Add(imgJ!);
                             else
                                 break;
@@ -162,7 +183,7 @@ public static class SkinLoader
             list.Add(img!);
         }
 
-        if (list.Count == 0 && TryLoadImage(baseName, mapFiles, skinFiles, out var single))
+        if (list.Count == 0 && TryLoadFromIndex(baseName, index, out var single))
             list.Add(single!);
 
         return list.ToArray();
@@ -215,25 +236,29 @@ public static class SkinLoader
         }
     }
 
-    private static Dictionary<string, string> IndexPngFiles(string dir)
+    private static Dictionary<string, string> IndexImageFiles(string dir)
     {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            // 1. Root-level PNGs ALWAYS take precedence for bare element names (e.g. hitcircle, default-0, cursor)
-            foreach (var file in Directory.EnumerateFiles(dir, "*.png", SearchOption.TopDirectoryOnly))
+            // .png has precedence over .jpg/.jpeg; root-level sprites take precedence over subfolders
+            string[] patterns = { "*.png", "*.jpg", "*.jpeg" };
+            foreach (string pattern in patterns)
             {
-                string nameWithoutExt = Path.GetFileNameWithoutExtension(file);
-                dict.TryAdd(nameWithoutExt, file);
+                foreach (var file in Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    string nameWithoutExt = Path.GetFileNameWithoutExtension(file);
+                    dict.TryAdd(nameWithoutExt, file);
+                }
             }
-
-            // 2. Subfolder PNGs are ONLY indexed by their relative path (e.g. "Assets/score/score-0"),
-            // matching osu!stable so alternate folders like "Nowy folder/" or "Alt/" never hijack root sprites!
-            foreach (var file in Directory.EnumerateFiles(dir, "*.png", SearchOption.AllDirectories))
+            foreach (string pattern in patterns)
             {
-                string rel = Path.GetRelativePath(dir, file);
-                string relNoExt = Path.ChangeExtension(rel, null).Replace('\\', '/');
-                dict.TryAdd(relNoExt, file);
+                foreach (var file in Directory.EnumerateFiles(dir, pattern, SearchOption.AllDirectories))
+                {
+                    string rel = Path.GetRelativePath(dir, file);
+                    string relNoExt = Path.ChangeExtension(rel, null).Replace('\\', '/');
+                    dict.TryAdd(relNoExt, file);
+                }
             }
         }
         catch
@@ -257,29 +282,44 @@ public static class SkinLoader
         return null;
     }
 
+    private static bool ParseIniBool(string val) =>
+        val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase);
+
     private static void ParseSkinIni(string path, SkinConfig cfg)
     {
         string section = string.Empty;
         bool hasExplicitComboPrefix = false;
         bool hasExplicitComboOverlap = false;
+        var numberedComboColours = new List<(int Number, int Order, RgbColor Color)>();
+        int comboOrder = 0;
+
         foreach (var raw in File.ReadLines(path))
         {
-            string line = raw;
-            int comment = line.IndexOf("//", StringComparison.Ordinal);
-            if (comment >= 0) line = line[..comment];
-            line = line.Trim();
-            if (line.Length == 0) continue;
+            string trimmedStart = raw.TrimStart();
+            if (trimmedStart.Length == 0 || trimmedStart.StartsWith("//", StringComparison.Ordinal))
+                continue;
 
-            if (line.StartsWith('[') && line.EndsWith(']'))
+            string trimmed = trimmedStart.TrimEnd();
+            if (trimmed.StartsWith('[') && trimmed.EndsWith(']'))
             {
-                section = line[1..^1].Trim();
+                section = trimmed[1..^1].Trim();
                 continue;
             }
 
-            int colon = line.IndexOf(':');
-            if (colon <= 0) continue;
-            string key = line[..colon].Trim();
-            string val = line[(colon + 1)..].Trim();
+            int colon = trimmed.IndexOf(':');
+            if (colon <= 0)
+                continue;
+
+            string key = trimmed[..colon].Trim();
+            string rawVal = trimmed[(colon + 1)..];
+            bool preserveSlashes = section.Equals("general", StringComparison.OrdinalIgnoreCase) &&
+                (key.Equals("name", StringComparison.OrdinalIgnoreCase) || key.Equals("author", StringComparison.OrdinalIgnoreCase));
+            if (!preserveSlashes)
+            {
+                int comment = rawVal.IndexOf("//", StringComparison.Ordinal);
+                if (comment >= 0) rawVal = rawVal[..comment];
+            }
+            string val = rawVal.Trim();
 
             switch (section.ToLowerInvariant())
             {
@@ -292,15 +332,18 @@ public static class SkinLoader
                             if (val.Equals("latest", StringComparison.OrdinalIgnoreCase)) cfg.Version = 2.7;
                             else if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double ver)) cfg.Version = ver;
                             break;
-                        case "cursorrotate": cfg.CursorRotate = val == "1"; break;
-                        case "cursorexpand": cfg.CursorExpand = val == "1"; break;
-                        case "cursorcentre": cfg.CursorCentre = val == "1"; break;
-                        case "cursortrailrotate": cfg.CursorTrailRotate = val == "1"; break;
-                        case "allowsliderballtint": cfg.AllowSliderBallTint = val == "1"; break;
-                        case "sliderballflip": cfg.SliderBallFlip = val == "1"; break;
+                        case "cursorrotate": cfg.CursorRotate = ParseIniBool(val); break;
+                        case "cursorexpand": cfg.CursorExpand = ParseIniBool(val); break;
+                        case "cursorcentre": cfg.CursorCentre = ParseIniBool(val); break;
+                        case "cursortrailrotate": cfg.CursorTrailRotate = ParseIniBool(val); break;
+                        case "allowsliderballtint": cfg.AllowSliderBallTint = ParseIniBool(val); break;
+                        case "sliderballflip": cfg.SliderBallFlip = ParseIniBool(val); break;
                         case "hitcircleoverlayabovenumber":
                         case "hitcircleoverlayabovenumer": // notorious osu! skin.ini typo supported by stable
-                            cfg.HitCircleOverlayAboveNumber = val == "1";
+                            cfg.HitCircleOverlayAboveNumber = ParseIniBool(val);
+                            break;
+                        case "layeredhitsounds":
+                            cfg.LayeredHitSounds = ParseIniBool(val);
                             break;
                         case "animationframerate":
                             if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double fps))
@@ -310,8 +353,14 @@ public static class SkinLoader
                     break;
 
                 case "colours":
-                    if (key.StartsWith("Combo", StringComparison.OrdinalIgnoreCase) && TryParseRgb(val, out var c))
-                        cfg.ComboColours.Add(c);
+                case "colors":
+                    if (key.StartsWith("Combo", StringComparison.OrdinalIgnoreCase) &&
+                        int.TryParse(key.AsSpan(5), out int comboNum) &&
+                        comboNum is >= 1 and <= 8 &&
+                        TryParseRgb(val, out var c))
+                    {
+                        numberedComboColours.Add((comboNum, comboOrder++, c));
+                    }
                     else if (key.Equals("SliderBorder", StringComparison.OrdinalIgnoreCase) && TryParseRgb(val, out var sb))
                         cfg.SliderBorder = sb;
                     else if (key.Equals("SliderTrackOverride", StringComparison.OrdinalIgnoreCase) && TryParseRgb(val, out var st))
@@ -345,6 +394,17 @@ public static class SkinLoader
                     }
                     break;
             }
+        }
+
+        if (numberedComboColours.Count > 0)
+        {
+            numberedComboColours.Sort((a, b) =>
+            {
+                int cmp = a.Number.CompareTo(b.Number);
+                return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+            });
+            foreach (var item in numberedComboColours)
+                cfg.ComboColours.Add(item.Color);
         }
 
         if (!hasExplicitComboPrefix)

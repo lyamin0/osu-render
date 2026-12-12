@@ -17,6 +17,7 @@ public sealed class SkinConfig
     public bool AllowSliderBallTint { get; set; } = false;
     public bool SliderBallFlip { get; set; } = true;
     public bool HitCircleOverlayAboveNumber { get; set; } = true;
+    public bool LayeredHitSounds { get; set; } = true;
     public double AnimationFramerate { get; set; } = -1; // -1 = frameCount per second
 
     // Colours

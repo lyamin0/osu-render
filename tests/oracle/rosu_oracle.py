@@ -16,7 +16,7 @@ def main():
     combo = int(args[6]) if len(args) > 6 else None
 
     bmap = rosu.Beatmap(path=path)
-    diff = rosu.Difficulty(mods=mods)
+    diff = rosu.Difficulty(mods=mods, lazer=False)
     attrs = diff.calculate(bmap)
 
     perf = rosu.Performance(mods=mods, lazer=False)

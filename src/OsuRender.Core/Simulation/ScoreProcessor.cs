@@ -12,20 +12,28 @@ public static class ScoreProcessor
         if (map.HitObjects.Count >= 2)
         {
             double breakTime = map.BreakPeriods.Sum(b => Math.Max(0.0, b.EndTime - b.StartTime));
-            drainSeconds = Math.Max(1.0, (map.HitObjects[^1].EndTime - map.HitObjects[0].Time - breakTime) / 1000.0);
+            drainSeconds = Math.Max(1.0, (map.HitObjects[^1].Time - map.HitObjects[0].Time - breakTime) / 1000.0);
         }
         double objectDensity = Math.Clamp(map.HitObjects.Count / drainSeconds * 8.0, 0.0, 16.0);
         int diffMultiplier = (int)Math.Round((map.HPDrainRate + map.OverallDifficulty + map.CircleSize + objectDensity) / 38.0 * 5.0);
         double modMultiplier = mods.ScoreMultiplier();
 
-        int score = 0;
+        var objectIndexLookup = new Dictionary<HitObject, int>(map.HitObjects.Count);
+        for (int idx = 0; idx < map.HitObjects.Count; idx++)
+            objectIndexLookup[map.HitObjects[idx]] = idx;
+
+        long score = 0;
         int combo = 0;
         int maxCombo = 0;
         int c300 = 0, c100 = 0, c50 = 0, cMiss = 0, cGeki = 0, cKatu = 0;
 
         // Track combo-end flawless/good for geki/katu
         bool currentComboAll300 = true;
+        bool currentComboHas50 = false;
         bool currentComboHasMiss = false;
+
+        // Unstable rate accumulator (HitCircle + SliderHead hits)
+        var hitErrors = new List<double>(map.HitObjects.Count);
 
         // HP model
         double hp = 1.0;
@@ -36,21 +44,21 @@ public static class ScoreProcessor
         {
             var ev = sim.Events[i];
 
-            // Passive HP drain between events (not during breaks)
-            if (ev.Time > lastTime && !IsInBreak(map, ev.Time))
+            // Passive HP drain between events subtracting overlapping breaks
+            if (ev.Time > lastTime)
             {
-                double dtSec = (ev.Time - lastTime) / 1000.0;
-                hp = Math.Max(0.0, hp - hpDrainPerSec * dtSec);
+                double dtSec = ComputeNonBreakSeconds(map.BreakPeriods, lastTime, ev.Time);
+                if (dtSec > 0)
+                    hp = Math.Max(0.0, hp - hpDrainPerSec * dtSec);
             }
             lastTime = ev.Time;
 
             bool isNewComboTrigger = false;
-            if (ev.Kind == JudgementKind.HitObject)
+            if (ev.Kind == JudgementKind.HitObject && objectIndexLookup.TryGetValue(ev.HitObject, out int objIdx))
             {
-                // Check if next object in map starts a new combo
-                int idx = map.HitObjects.IndexOf(ev.HitObject);
-                isNewComboTrigger = idx == map.HitObjects.Count - 1 ||
-                                    (idx >= 0 && idx + 1 < map.HitObjects.Count && map.HitObjects[idx + 1].NewCombo);
+                isNewComboTrigger = objIdx == map.HitObjects.Count - 1 ||
+                                    (objIdx + 1 < map.HitObjects.Count &&
+                                     (map.HitObjects[objIdx + 1].NewCombo || map.HitObjects[objIdx + 1] is Spinner));
             }
 
             switch (ev.Kind)
@@ -58,18 +66,27 @@ public static class ScoreProcessor
                 case JudgementKind.HitObject:
                     if (ev.HitObject is Slider)
                     {
-                        // Slider final hit value is awarded, combo already incremented by head/ticks/repeats/end
-                        int baseVal = ev.Result switch
+                        if (ev.Result == HitResult.Miss)
                         {
-                            HitResult.Great => 300,
-                            HitResult.Ok => 100,
-                            HitResult.Meh => 50,
-                            _ => 0
-                        };
-                        if (baseVal > 0)
+                            combo = 0;
+                            hp = Math.Max(0.0, hp - DifficultyMods.DifficultyRange(diff.HP, 0.04, 0.08, 0.12));
+                        }
+                        else
                         {
-                            int comboFactor = Math.Max(0, combo - 1);
-                            score += baseVal + (int)(baseVal * (comboFactor * diffMultiplier * modMultiplier / 25.0));
+                            // Slider final hit value is awarded, combo already incremented by head/ticks/repeats/end
+                            int baseVal = ev.Result switch
+                            {
+                                HitResult.Great => 300,
+                                HitResult.Ok => 100,
+                                HitResult.Meh => 50,
+                                _ => 0
+                            };
+                            if (baseVal > 0)
+                            {
+                                int comboFactor = Math.Max(0, combo - 1);
+                                score += baseVal + (long)(baseVal * (comboFactor * diffMultiplier * modMultiplier / 25.0));
+                                hp = Math.Min(1.0, hp + (ev.Result == HitResult.Great ? 0.06 : ev.Result == HitResult.Ok ? 0.025 : 0.005));
+                            }
                         }
                     }
                     else
@@ -85,6 +102,9 @@ public static class ScoreProcessor
                         }
                         else
                         {
+                            if (ev.HitObject is HitCircle)
+                                hitErrors.Add(ev.HitErrorMs);
+
                             int baseVal = ev.Result switch
                             {
                                 HitResult.Great => 300,
@@ -93,7 +113,7 @@ public static class ScoreProcessor
                                 _ => 0
                             };
                             int comboFactor = Math.Max(0, combo - 1);
-                            score += baseVal + (int)(baseVal * (comboFactor * diffMultiplier * modMultiplier / 25.0));
+                            score += baseVal + (long)(baseVal * (comboFactor * diffMultiplier * modMultiplier / 25.0));
                             combo++;
                             maxCombo = Math.Max(maxCombo, combo);
                             hp = Math.Min(1.0, hp + (ev.Result == HitResult.Great ? 0.06 : ev.Result == HitResult.Ok ? 0.025 : 0.005));
@@ -104,20 +124,33 @@ public static class ScoreProcessor
                     {
                         case HitResult.Great: c300++; break;
                         case HitResult.Ok: c100++; currentComboAll300 = false; break;
-                        case HitResult.Meh: c50++; currentComboAll300 = false; break;
+                        case HitResult.Meh: c50++; currentComboAll300 = false; currentComboHas50 = true; break;
                         case HitResult.Miss:
                             if (ev.HitObject is Slider) { cMiss++; currentComboHasMiss = true; currentComboAll300 = false; }
                             break;
                     }
 
-                    if (isNewComboTrigger)
+                    if (isNewComboTrigger || ev.HitObject is Spinner)
                     {
-                        if (!currentComboHasMiss)
+                        bool isGeki = false, isKatu = false;
+                        if (ev.HitObject is not Spinner && !currentComboHasMiss)
                         {
-                            if (currentComboAll300) cGeki++;
-                            else cKatu++;
+                            if (currentComboAll300)
+                            {
+                                isGeki = true;
+                                cGeki++;
+                            }
+                            else if (!currentComboHas50)
+                            {
+                                isKatu = true;
+                                cKatu++;
+                            }
                         }
+                        if (isGeki || isKatu)
+                            sim.Events[i] = ev with { IsGeki = isGeki, IsKatu = isKatu };
+
                         currentComboAll300 = true;
+                        currentComboHas50 = false;
                         currentComboHasMiss = false;
                     }
                     break;
@@ -130,6 +163,7 @@ public static class ScoreProcessor
                     }
                     else
                     {
+                        hitErrors.Add(ev.HitErrorMs);
                         score += 30;
                         combo++;
                         maxCombo = Math.Max(maxCombo, combo);
@@ -168,20 +202,25 @@ public static class ScoreProcessor
                     }
                     break;
 
+                case JudgementKind.SpinnerTick:
+                    score += 100;
+                    hp = Math.Min(1.0, hp + 0.008);
+                    break;
+
                 case JudgementKind.SpinnerBonus:
                     score += 1100;
                     hp = Math.Min(1.0, hp + 0.02);
                     break;
             }
 
-            if (ev.Kind == JudgementKind.HitObject)
-            {
-                double acc = ComputeAccuracy(c300, c100, c50, cMiss);
-                sim.Timeline.Add(new TimelineSample(
-                    ev.Time, score, combo, maxCombo, acc, hp, c300, c100, c50, cMiss, 0.0));
-            }
+            double acc = ComputeAccuracy(c300, c100, c50, cMiss);
+            sim.Timeline.Add(new TimelineSample(
+                ev.Time, score, combo, maxCombo, acc, hp, c300, c100, c50, cMiss, 0.0));
         }
 
+        double ur = ComputeUnstableRate(hitErrors);
+        sim.UnstableRate = ur;
+        sim.ConvertedUnstableRate = diff.ClockRate > 0 ? ur / diff.ClockRate : ur;
         sim.Count300 = c300;
         sim.Count100 = c100;
         sim.Count50 = c50;
@@ -192,6 +231,37 @@ public static class ScoreProcessor
         sim.TotalScore = score;
         sim.Accuracy = ComputeAccuracy(c300, c100, c50, cMiss);
         sim.Grade = ComputeGrade(c300, c100, c50, cMiss, mods);
+    }
+
+    private static double ComputeNonBreakSeconds(List<BreakPeriod> breaks, double startMs, double endMs)
+    {
+        if (endMs <= startMs) return 0.0;
+        double span = endMs - startMs;
+        double overlap = 0.0;
+        foreach (var bp in breaks)
+        {
+            double s = Math.Max(startMs, bp.StartTime);
+            double e = Math.Min(endMs, bp.EndTime);
+            if (e > s)
+                overlap += e - s;
+        }
+        return Math.Max(0.0, (span - overlap) / 1000.0);
+    }
+
+    private static double ComputeUnstableRate(List<double> hitErrors)
+    {
+        if (hitErrors.Count < 2) return 0.0;
+        double sum = 0.0;
+        for (int i = 0; i < hitErrors.Count; i++) sum += hitErrors[i];
+        double mean = sum / hitErrors.Count;
+        double varSum = 0.0;
+        for (int i = 0; i < hitErrors.Count; i++)
+        {
+            double d = hitErrors[i] - mean;
+            varSum += d * d;
+        }
+        double stdDev = Math.Sqrt(varSum / hitErrors.Count);
+        return 10.0 * stdDev;
     }
 
     public static double ComputeAccuracy(int c300, int c100, int c50, int cMiss)

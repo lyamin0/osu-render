@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
@@ -40,6 +41,27 @@ public sealed class LauncherApp : IDisposable
         Visuals
     }
 
+    private enum ReplaySortMode
+    {
+        DateDesc,
+        AccuracyDesc,
+        StarsDesc,
+        TitleAsc
+    }
+
+    private sealed record RenderQueueItem(
+        string ReplayPath,
+        string BeatmapPath,
+        string DisplayLabel,
+        string SkinName,
+        int Width,
+        int Height,
+        int Fps,
+        VideoCodecType Codec,
+        int Quality,
+        int MotionBlurSamples,
+        string OutputPath);
+
     private sealed class PreparedSession
     {
         public required Beatmap Map { get; init; }
@@ -48,6 +70,15 @@ public sealed class LauncherApp : IDisposable
         public required SimulationResult Simulation { get; init; }
         public required SkinData SkinData { get; init; }
         public required MixedAudio Audio { get; init; }
+        public string? TempWavPath { get; init; }
+        public string? ResolvedCodec { get; init; }
+        public int VideoWidth { get; init; }
+        public int VideoHeight { get; init; }
+        public int Fps { get; init; }
+        public VideoCodecType Codec { get; init; }
+        public int Quality { get; init; }
+        public int MotionBlurSamples { get; init; }
+        public string? OutputPath { get; init; }
     }
 
     private sealed class ActionProgress<T> : IProgress<T>
@@ -62,6 +93,8 @@ public sealed class LauncherApp : IDisposable
     private readonly AppSettings _settings;
     private readonly PlayfieldScene _scene;
     private readonly UiFonts? _fonts;
+    private readonly object _sync = new();
+    private readonly ConcurrentQueue<Action> _uiActions = new();
 
     private AppMode _mode = AppMode.Launcher;
     private NavSection _activeSection = NavSection.Replays;
@@ -76,10 +109,28 @@ public sealed class LauncherApp : IDisposable
     private bool _libraryLoaded;
     private string _osuPathInput = string.Empty;
     private string _replayFilter = string.Empty;
+    private ReplaySortMode _replaySort = ReplaySortMode.DateDesc;
+    private readonly List<int> _filteredReplayIndices = new();
+    private string _cachedReplayFilter = "\0";
+    private ReplaySortMode _cachedReplaySort = (ReplaySortMode)(-1);
+    private int _libraryRevision;
+    private int _builtReplayRevision = -1;
+
+    private readonly List<RenderQueueItem> _renderQueue = new();
+    private readonly Queue<RenderQueueItem> _activeQueueRun = new();
+    private bool _isRenderingQueue;
+    private int _queueCurrentIndex;
+    private int _queueTotalCount;
+    private bool _isScrubbingPreview;
+    private bool _wasPlayingBeforeScrub;
 
     private readonly Dictionary<string, string> _droppedBeatmapsByMd5 = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _droppedTitlesByMd5 = new(StringComparer.OrdinalIgnoreCase);
     private Replay? _selectedReplay;
     private string? _selectedReplayBeatmapPath;
+    private bool _selectedBeatmapExists;
+    private int _selectionSeq;
+    private volatile bool _selectionLoading;
     private string _selectedReplayTitle = string.Empty;
     private double _selectedReplayStars;
     private int _selectedReplayIndex = -1;
@@ -112,7 +163,7 @@ public sealed class LauncherApp : IDisposable
     private string _lastExportedFile = string.Empty;
     private PreparedSession? _pendingPrepared;
 
-    public bool IsLibraryReady => _libraryLoaded && !_libraryLoading;
+    public bool IsLibraryReady => _libraryLoaded && !_libraryLoading && !_selectionLoading;
 
     private static readonly (string Label, int W, int H)[] FixedResPresets =
     {
@@ -204,24 +255,27 @@ public sealed class LauncherApp : IDisposable
         string currentVer = Program.CurrentVersion;
         Task.Run(() => AppUpdater.CheckForUpdateAsync(currentVer)).ContinueWith(t =>
         {
-            _checkingUpdates = false;
-            if (t.IsCompletedSuccessfully)
+            _uiActions.Enqueue(() =>
             {
-                var info = t.Result;
-                if (info != null)
+                _checkingUpdates = false;
+                if (t.IsCompletedSuccessfully)
                 {
-                    _availableUpdate = info;
-                    _updateDismissed = false;
+                    var info = t.Result;
+                    if (info != null)
+                    {
+                        _availableUpdate = info;
+                        _updateDismissed = false;
+                    }
+                    else if (manual)
+                    {
+                        SetStatus(L10n.UpdateUpToDate(currentVer));
+                    }
                 }
                 else if (manual)
                 {
-                    SetStatus(L10n.UpdateUpToDate(currentVer));
+                    _errorMessage = L10n.UpdateCheckFailed;
                 }
-            }
-            else if (manual)
-            {
-                _errorMessage = L10n.UpdateCheckFailed;
-            }
+            });
         });
     }
 
@@ -249,20 +303,26 @@ public sealed class LauncherApp : IDisposable
         {
             if (t.IsCompletedSuccessfully)
             {
-                SetStatus(L10n.UpdateLaunchingInstaller);
                 Interlocked.Exchange(ref _pendingInstallerPath, t.Result);
+                _uiActions.Enqueue(() => SetStatus(L10n.UpdateLaunchingInstaller));
             }
             else if (t.IsCanceled || t.Exception?.GetBaseException() is OperationCanceledException)
             {
-                _downloadingUpdate = false;
-                SetStatus(L10n.UpdateCancelled);
+                _uiActions.Enqueue(() =>
+                {
+                    _downloadingUpdate = false;
+                    SetStatus(L10n.UpdateCancelled);
+                });
             }
             else
             {
-                _downloadingUpdate = false;
-                string errMsg = t.Exception?.GetBaseException().Message ?? "Unknown error";
-                _updateError = L10n.UpdateDownloadFailed(errMsg);
-                _errorMessage = _updateError;
+                string errMsg = t.Exception?.GetBaseException().Message ?? L10n.UnknownError;
+                _uiActions.Enqueue(() =>
+                {
+                    _downloadingUpdate = false;
+                    _updateError = L10n.UpdateDownloadFailed(errMsg);
+                    _errorMessage = _updateError;
+                });
             }
         });
     }
@@ -284,37 +344,42 @@ public sealed class LauncherApp : IDisposable
     {
         if (_libraryLoading) return;
         _libraryLoading = true;
+        bool scanAutosaved = _settings.ScanAutosavedReplays;
         SetStatus(L10n.StatusScanningLibrary);
         Task.Run(() =>
         {
             var lib = new OsuLibrary();
-            lib.Load(osuPath);
+            lib.Load(osuPath, scanAutosaved);
             return lib;
         }).ContinueWith(t =>
         {
-            if (t.IsCompletedSuccessfully)
+            _uiActions.Enqueue(() =>
             {
-                _library = t.Result;
-                SetStatus(
-                    L10n.StatusLibraryReady(_library.Replays.Count, _library.Skins.Count, _library.BeatmapIndex.Count),
-                    isLibraryReady: true);
-                if (string.IsNullOrEmpty(_settings.SelectedSkin) && _library.Skins.Count > 0)
+                if (t.IsCompletedSuccessfully)
                 {
-                    string? defSkin = AppSettings.GetUserDefaultSkin();
-                    _settings.SelectedSkin = (!string.IsNullOrEmpty(defSkin) && _library.Skins.Contains(defSkin, StringComparer.OrdinalIgnoreCase))
-                        ? defSkin
-                        : _library.Skins[0];
-                    _settings.Save();
+                    _library = t.Result;
+                    _libraryRevision++;
+                    SetStatus(
+                        L10n.StatusLibraryReady(_library.Replays.Count, _library.Skins.Count, _library.BeatmapIndex.Count),
+                        isLibraryReady: true);
+                    if (string.IsNullOrEmpty(_settings.SelectedSkin) && _library.Skins.Count > 0)
+                    {
+                        string? defSkin = AppSettings.GetUserDefaultSkin();
+                        _settings.SelectedSkin = (!string.IsNullOrEmpty(defSkin) && _library.Skins.Contains(defSkin, StringComparer.OrdinalIgnoreCase))
+                            ? defSkin
+                            : _library.Skins[0];
+                        _settings.Save();
+                    }
+                    if (_selectedReplay == null && _library.Replays.Count > 0)
+                        SelectReplayFromLibrary(0);
                 }
-                if (_selectedReplay == null && _library.Replays.Count > 0)
-                    SelectReplayFromLibrary(0);
-            }
-            else
-            {
-                _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.ErrLibraryLoad;
-            }
-            _libraryLoading = false;
-            _libraryLoaded = true;
+                else
+                {
+                    _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.ErrLibraryLoad;
+                }
+                _libraryLoading = false;
+                _libraryLoaded = true;
+            });
         });
     }
 
@@ -330,43 +395,79 @@ public sealed class LauncherApp : IDisposable
         string ext = Path.GetExtension(path).ToLowerInvariant();
         _errorMessage = string.Empty;
 
-        try
+        if (ext == ".osr")
         {
-            if (ext == ".osr")
+            int seq = ++_selectionSeq;
+            _selectionLoading = true;
+            SetStatus(L10n.StatusPreparingSession);
+            Task.Run(() => ReplayParser.ParseFile(path)).ContinueWith(t =>
             {
-                var replay = ReplayParser.ParseFile(path);
-                if (replay.GameMode != 0)
+                _uiActions.Enqueue(() =>
                 {
-                    _errorMessage = L10n.ErrOnlyStandard;
-                    return;
-                }
-                _selectedReplay = replay;
-                _selectedReplayIndex = -1;
-                ResolveSelectedReplayBeatmap();
-                SetStatus(L10n.StatusReplayLoaded(Path.GetFileName(path)));
-            }
-            else if (ext == ".osz")
-            {
-                string cacheRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OsuRender", "osz_cache");
-                var maps = BeatmapParser.ExtractAndParseOsz(path, cacheRoot);
-                foreach (var m in maps)
-                    _droppedBeatmapsByMd5[m.Md5Hash] = m.FilePath;
-                SetStatus(L10n.StatusOszExtracted(maps.Count));
-                if (_selectedReplay != null)
+                    if (seq != _selectionSeq) return;
+                    _selectionLoading = false;
+                    if (!t.IsCompletedSuccessfully)
+                    {
+                        _errorMessage = L10n.ErrFileRead(t.Exception?.GetBaseException().Message ?? "Error");
+                        return;
+                    }
+                    var replay = t.Result;
+                    if (replay.GameMode != 0)
+                    {
+                        _errorMessage = L10n.ErrOnlyStandard;
+                        return;
+                    }
+                    _selectedReplay = replay;
+                    _selectedReplayIndex = -1;
                     ResolveSelectedReplayBeatmap();
-            }
-            else if (ext == ".osu")
-            {
-                var m = BeatmapParser.ParseFile(path);
-                _droppedBeatmapsByMd5[m.Md5Hash] = m.FilePath;
-                SetStatus(L10n.StatusBeatmapLoaded(m.DisplayTitle));
-                if (_selectedReplay != null)
-                    ResolveSelectedReplayBeatmap();
-            }
+                    SetStatus(L10n.StatusReplayLoaded(Path.GetFileName(path)));
+                });
+            });
         }
-        catch (Exception ex)
+        else if (ext == ".osz")
         {
-            _errorMessage = L10n.ErrFileRead(ex.Message);
+            SetStatus(L10n.StatusPreparingSession);
+            string cacheRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OsuRender", "osz_cache");
+            Task.Run(() => BeatmapParser.ExtractAndParseOsz(path, cacheRoot)).ContinueWith(t =>
+            {
+                _uiActions.Enqueue(() =>
+                {
+                    if (!t.IsCompletedSuccessfully)
+                    {
+                        _errorMessage = L10n.ErrFileRead(t.Exception?.GetBaseException().Message ?? "Error");
+                        return;
+                    }
+                    var maps = t.Result;
+                    foreach (var m in maps)
+                    {
+                        _droppedBeatmapsByMd5[m.Md5Hash] = m.FilePath;
+                        _droppedTitlesByMd5[m.Md5Hash] = m.DisplayTitle;
+                    }
+                    SetStatus(L10n.StatusOszExtracted(maps.Count));
+                    if (_selectedReplay != null)
+                        ResolveSelectedReplayBeatmap();
+                });
+            });
+        }
+        else if (ext == ".osu")
+        {
+            Task.Run(() => BeatmapParser.ParseFile(path)).ContinueWith(t =>
+            {
+                _uiActions.Enqueue(() =>
+                {
+                    if (!t.IsCompletedSuccessfully)
+                    {
+                        _errorMessage = L10n.ErrFileRead(t.Exception?.GetBaseException().Message ?? "Error");
+                        return;
+                    }
+                    var m = t.Result;
+                    _droppedBeatmapsByMd5[m.Md5Hash] = m.FilePath;
+                    _droppedTitlesByMd5[m.Md5Hash] = m.DisplayTitle;
+                    SetStatus(L10n.StatusBeatmapLoaded(m.DisplayTitle));
+                    if (_selectedReplay != null)
+                        ResolveSelectedReplayBeatmap();
+                });
+            });
         }
     }
 
@@ -375,16 +476,38 @@ public sealed class LauncherApp : IDisposable
         if (index < 0 || index >= _library.Replays.Count) return;
         _selectedReplayIndex = index;
         var entry = _library.Replays[index];
-        _selectedReplay = ReplayParser.ParseFile(entry.FilePath);
+        int seq = ++_selectionSeq;
+        _selectionLoading = true;
         _selectedReplayTitle = entry.BeatmapTitle;
-        _selectedReplayBeatmapPath = entry.BeatmapPath;
+        SetSelectedBeatmapPath(entry.BeatmapPath);
         _selectedReplayStars = entry.StarRating;
-        if (_selectedReplayBeatmapPath == null)
-            ResolveSelectedReplayBeatmap();
-        else if (_selectedReplayStars <= 0.0)
-            QueueStarRatingCalc(_selectedReplayBeatmapPath, _selectedReplay.Mods);
-        QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
-        UpdateDefaultOutputName();
+
+        Task.Run(() => ReplayParser.ParseFile(entry.FilePath)).ContinueWith(t =>
+        {
+            _uiActions.Enqueue(() =>
+            {
+                if (seq != _selectionSeq) return;
+                _selectionLoading = false;
+                if (!t.IsCompletedSuccessfully)
+                {
+                    _errorMessage = L10n.ErrFileRead(t.Exception?.GetBaseException().Message ?? "Error");
+                    return;
+                }
+                _selectedReplay = t.Result;
+                if (!_selectedBeatmapExists)
+                    ResolveSelectedReplayBeatmap();
+                else if (_selectedReplayStars <= 0.0 && _selectedReplayBeatmapPath != null)
+                    QueueStarRatingCalc(_selectedReplayBeatmapPath, _selectedReplay.Mods);
+                QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
+                UpdateDefaultOutputName();
+            });
+        });
+    }
+
+    private void SetSelectedBeatmapPath(string? path)
+    {
+        _selectedReplayBeatmapPath = path;
+        _selectedBeatmapExists = !string.IsNullOrEmpty(path) && File.Exists(path);
     }
 
     private void ResolveSelectedReplayBeatmap()
@@ -395,15 +518,14 @@ public sealed class LauncherApp : IDisposable
 
         if (_droppedBeatmapsByMd5.TryGetValue(md5, out var dropped))
         {
-            _selectedReplayBeatmapPath = dropped;
-            var m = BeatmapParser.ParseFile(dropped);
-            _selectedReplayTitle = m.DisplayTitle;
+            SetSelectedBeatmapPath(dropped);
+            _selectedReplayTitle = _droppedTitlesByMd5.TryGetValue(md5, out var title) ? title : Path.GetFileNameWithoutExtension(dropped);
             QueueStarRatingCalc(dropped, _selectedReplay.Mods);
         }
         else
         {
             string? libPath = _library.FindBeatmapFileByMd5(md5);
-            _selectedReplayBeatmapPath = libPath;
+            SetSelectedBeatmapPath(libPath);
             if (libPath != null && _library.BeatmapIndex.TryGetValue(md5, out var entry))
             {
                 _selectedReplayTitle = $"{entry.Artist} - {entry.Title} [{entry.Difficulty}]";
@@ -429,8 +551,11 @@ public sealed class LauncherApp : IDisposable
                 var map = BeatmapParser.ParseFile(capturedPath);
                 DifficultyMods.PrepareBeatmapForMods(map, mods);
                 double sr = OsuDifficultyCalculator.Calculate(map, mods).StarRating;
-                if (_selectedReplayBeatmapPath == capturedPath)
-                    _selectedReplayStars = sr;
+                _uiActions.Enqueue(() =>
+                {
+                    if (_selectedReplayBeatmapPath == capturedPath)
+                        _selectedReplayStars = sr;
+                });
             }
             catch { }
         });
@@ -440,7 +565,7 @@ public sealed class LauncherApp : IDisposable
     {
         if (string.IsNullOrEmpty(mapPath) || !File.Exists(mapPath))
         {
-            lock (this) _pendingCardBgImagePath = string.Empty;
+            lock (_sync) _pendingCardBgImagePath = string.Empty;
             return;
         }
         if (mapPath == _cardBgLoadedMapPath) return;
@@ -454,11 +579,11 @@ public sealed class LauncherApp : IDisposable
                 string? bg = string.IsNullOrEmpty(m.BackgroundFilename)
                     ? null
                     : AudioMixer.FindFileCaseInsensitive(m.DirectoryPath, m.BackgroundFilename);
-                lock (this) _pendingCardBgImagePath = bg ?? string.Empty;
+                lock (_sync) _pendingCardBgImagePath = bg ?? string.Empty;
             }
             catch
             {
-                lock (this) _pendingCardBgImagePath = string.Empty;
+                lock (_sync) _pendingCardBgImagePath = string.Empty;
             }
         });
     }
@@ -491,12 +616,17 @@ public sealed class LauncherApp : IDisposable
     {
         if (_mode != AppMode.Preview || _previewPlayer == null || _activeSession == null)
             return;
-        if (button != MouseButton.Left) return;
+        if (button != MouseButton.Left || ImGui.GetIO().WantCaptureMouse) return;
 
         int w = Math.Max(1, _window.Size.X);
         int h = Math.Max(1, _window.Size.Y);
-        if (mouse.Position.Y >= h - UiTheme.S(24f))
+        if (mouse.Position.Y >= h - UiTheme.S(28f))
         {
+            _isScrubbingPreview = true;
+            _wasPlayingBeforeScrub = _previewPlayer.IsPlaying;
+            if (_wasPlayingBeforeScrub)
+                _previewPlayer.Pause();
+
             double frac = Math.Clamp(mouse.Position.X / w, 0.0, 1.0);
             double targetMs = _activeSession.Audio.StartBeatmapMs +
                               frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
@@ -511,6 +641,24 @@ public sealed class LauncherApp : IDisposable
 
         if (_mode == AppMode.Preview && _previewPlayer != null)
         {
+            if (_isScrubbingPreview && _activeSession != null)
+            {
+                if (ImGui.IsMouseDown(ImGuiMouseButton.Left))
+                {
+                    float winW = Math.Max(1f, _window.Size.X);
+                    double frac = Math.Clamp(ImGui.GetMousePos().X / winW, 0.0, 1.0);
+                    double targetMs = _activeSession.Audio.StartBeatmapMs +
+                                      frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
+                    _previewPlayer.SeekBeatmapMs(targetMs);
+                }
+                else
+                {
+                    _isScrubbingPreview = false;
+                    if (_wasPlayingBeforeScrub)
+                        _previewPlayer.Play();
+                }
+            }
+
             double timeMs = _previewPlayer.CurrentBeatmapMs;
             _scene.Draw(timeMs, 0, w, h);
 
@@ -523,7 +671,15 @@ public sealed class LauncherApp : IDisposable
         if (_mode == AppMode.Exporting && _exporter != null)
         {
             if (!_exporter.IsCompleted && !_exporter.IsCancelled)
+            {
                 _exporter.StepBatch(25.0);
+            }
+            else if (_exporter.IsCompleted && string.IsNullOrEmpty(_exporter.ErrorMessage) && _isRenderingQueue && _activeQueueRun.Count > 0)
+            {
+                _exporter.Dispose();
+                _exporter = null;
+                StartNextQueueItem();
+            }
         }
 
         _gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
@@ -677,10 +833,10 @@ public sealed class LauncherApp : IDisposable
             ImGui.SameLine();
             if (UiTheme.SecondaryButton($"{L10n.BtnWhatsNew}##WhatsNew", new Vector2(btnNotesW, btnH)))
             {
-                if (!string.IsNullOrWhiteSpace(update.HtmlUrl))
+                if (AppUpdater.IsAllowedGitHubUrl(update.HtmlUrl))
                 {
                     try { Process.Start(new ProcessStartInfo(update.HtmlUrl) { UseShellExecute = true }); }
-                    catch { }
+                    catch (Exception ex) { _errorMessage = ex.Message; }
                 }
             }
 
@@ -808,9 +964,11 @@ public sealed class LauncherApp : IDisposable
     private void DrawFooter()
     {
         float availW = ImGui.GetContentRegionAvail().X;
-        float btnW = UiTheme.S(172f);
+        float prevBtnW = UiTheme.S(142f);
+        float queueBtnW = UiTheme.S(102f);
+        float renderBtnW = UiTheme.S(158f);
         float btnH = UiTheme.S(42f);
-        float rightBtnsW = btnW * 2f + UiTheme.S(12f);
+        float rightBtnsW = prevBtnW + queueBtnW + renderBtnW + UiTheme.S(20f);
 
         // Left status / error text
         ImGui.PushStyleColor(ImGuiCol.ChildBg, Vector4.Zero);
@@ -830,12 +988,15 @@ public sealed class LauncherApp : IDisposable
         ImGui.EndChild();
 
         ImGui.SameLine();
-        bool canRun = _selectedReplay != null && !string.IsNullOrEmpty(_selectedReplayBeatmapPath) && File.Exists(_selectedReplayBeatmapPath) && _mode == AppMode.Launcher;
+        bool canRun = _selectedReplay != null && _selectedBeatmapExists && _mode == AppMode.Launcher;
         ImGui.BeginDisabled(!canRun);
-        if (UiTheme.SecondaryButton($"{L10n.BtnPreview}##FooterPreview", new Vector2(btnW, btnH)))
+        if (UiTheme.SecondaryButton($"{L10n.BtnPreview}##FooterPreview", new Vector2(prevBtnW, btnH)))
             StartSessionAsync(export: false);
         ImGui.SameLine();
-        if (UiTheme.PrimaryButton($"{L10n.BtnRenderMp4}##FooterRender", new Vector2(btnW, btnH)))
+        if (UiTheme.Button($"{L10n.BtnAddToQueue}##FooterQueue", new Vector2(queueBtnW, btnH)))
+            AddCurrentReplayToQueue();
+        ImGui.SameLine();
+        if (UiTheme.PrimaryButton($"{L10n.BtnRenderMp4}##FooterRender", new Vector2(renderBtnW, btnH)))
             StartSessionAsync(export: true);
         ImGui.EndDisabled();
     }
@@ -894,11 +1055,36 @@ public sealed class LauncherApp : IDisposable
         float remainH = MathF.Floor(MathF.Max(UiTheme.S(240f), ImGui.GetContentRegionAvail().Y));
         float leftW = MathF.Floor(ImGui.GetContentRegionAvail().X * 0.58f);
 
-        // Left: Search + Replay List card
+        // Left: Search + Sort + Autosaved toggle + Virtualized Replay List card
         UiTheme.BeginCard("##ReplayListCard", new Vector2(leftW, remainH), padding: 14f);
-        ImGui.SetNextItemWidth(-1);
+        float sortComboW = UiTheme.S(152f);
+        float filterW = MathF.Max(UiTheme.S(120f), ImGui.GetContentRegionAvail().X - sortComboW - ImGui.GetStyle().ItemSpacing.X);
+        ImGui.SetNextItemWidth(filterW);
         ImGui.InputTextWithHint("##Filter", L10n.SearchReplaysHint, ref _replayFilter, 128);
-        ImGui.Spacing();
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(sortComboW);
+        string sortPreview = GetSortLabel(_replaySort);
+        if (ImGui.BeginCombo("##SortCombo", sortPreview))
+        {
+            foreach (ReplaySortMode mode in Enum.GetValues<ReplaySortMode>())
+            {
+                bool sel = mode == _replaySort;
+                if (ImGui.Selectable(GetSortLabel(mode), sel))
+                    _replaySort = mode;
+            }
+            ImGui.EndCombo();
+        }
+
+        bool scanAutosaved = _settings.ScanAutosavedReplays;
+        if (ImGui.Checkbox($"{L10n.ChkScanAutosaved}##ScanAuto", ref scanAutosaved))
+        {
+            _settings.ScanAutosavedReplays = scanAutosaved;
+            _settings.Save();
+            if (!string.IsNullOrEmpty(_settings.OsuPath))
+                ReloadLibraryAsync(_settings.OsuPath);
+        }
+
+        EnsureFilteredReplayIndices();
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, Vector4.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
@@ -907,7 +1093,7 @@ public sealed class LauncherApp : IDisposable
         {
             ImGui.TextColored(UiTheme.TextSecondary, L10n.LoadingReplays);
         }
-        else if (_library.Replays.Count == 0)
+        else if (_filteredReplayIndices.Count == 0)
         {
             ImGui.TextColored(UiTheme.TextMuted, L10n.NoReplaysFound);
         }
@@ -919,86 +1105,87 @@ public sealed class LauncherApp : IDisposable
             float selBarW = MathF.Max(3f, UiTheme.S(3.5f));
             float selBarInset = UiTheme.S(7f);
 
-            for (int i = 0; i < _library.Replays.Count; i++)
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(0f, UiTheme.S(3f)));
+            unsafe
             {
-                var r = _library.Replays[i];
-                if (!string.IsNullOrWhiteSpace(_replayFilter))
+                ImGuiListClipper* rawClipper = ImGuiNative.ImGuiListClipper_ImGuiListClipper();
+                var clipper = new ImGuiListClipperPtr(rawClipper);
+                clipper.Begin(_filteredReplayIndices.Count, -1f);
+                while (clipper.Step())
                 {
-                    bool match = r.BeatmapTitle.Contains(_replayFilter, StringComparison.OrdinalIgnoreCase) ||
-                                 r.PlayerName.Contains(_replayFilter, StringComparison.OrdinalIgnoreCase) ||
-                                 r.Mods.ToShortString().Contains(_replayFilter, StringComparison.OrdinalIgnoreCase);
-                    if (!match) continue;
+                    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
+                    {
+                        int libIdx = _filteredReplayIndices[row];
+                        var r = _library.Replays[libIdx];
+                        bool selected = libIdx == _selectedReplayIndex;
+                        var rowPos = ImGui.GetCursorScreenPos();
+                        float rowW = ImGui.GetContentRegionAvail().X;
+
+                        ImGui.PushID(libIdx);
+                        bool clicked = ImGui.InvisibleButton("##Row", new Vector2(rowW, rowH));
+                        bool hovered = ImGui.IsItemHovered();
+                        ImGui.PopID();
+
+                        if (clicked) SelectReplayFromLibrary(libIdx);
+
+                        var rowBg = selected ? UiTheme.AccentPink with { W = 0.16f }
+                            : hovered ? UiTheme.BgCardHover
+                            : UiTheme.Hex(0x161A25, 0.75f);
+                        dl.AddRectFilled(rowPos, rowPos + new Vector2(rowW, rowH), UiTheme.Col32(rowBg), rowRounding);
+
+                        if (selected)
+                        {
+                            dl.AddRectFilled(
+                                rowPos + new Vector2(0, selBarInset),
+                                rowPos + new Vector2(selBarW, rowH - selBarInset),
+                                UiTheme.Col32(UiTheme.AccentPink),
+                                UiTheme.S(2f));
+                        }
+
+                        string modsStr = r.Mods.ToShortString();
+                        string accStr = string.Create(CultureInfo.InvariantCulture, $"{r.Accuracy:0.00}%");
+                        var accSz = ImGui.CalcTextSize(accStr);
+                        var modSz = ImGui.CalcTextSize(modsStr);
+                        float badgeW = modSz.X + UiTheme.S(14f);
+
+                        float rightX = MathF.Floor(rowPos.X + rowW - UiTheme.S(10f));
+                        dl.AddText(new Vector2(MathF.Floor(rightX - accSz.X), MathF.Floor(rowPos.Y + UiTheme.S(6f))), UiTheme.Col32(UiTheme.TextPrimary), accStr);
+
+                        Vector4 modCol = modsStr == "NM" ? UiTheme.TextMuted : UiTheme.AccentCyan;
+                        float modPillH = MathF.Ceiling(modSz.Y) + UiTheme.S(2f);
+                        var modRectMin = new Vector2(MathF.Floor(rightX - badgeW), MathF.Floor(rowPos.Y + rowH - modPillH - UiTheme.S(5f)));
+                        var modRectMax = new Vector2(rightX, modRectMin.Y + modPillH);
+                        dl.AddRectFilled(modRectMin, modRectMax, UiTheme.Col32(modCol with { W = 0.18f }), UiTheme.S(4f));
+                        dl.AddText(new Vector2(MathF.Floor(modRectMin.X + UiTheme.S(7f)), MathF.Floor(modRectMin.Y + UiTheme.S(1f))), UiTheme.Col32(modCol), modsStr);
+
+                        float rightBlockW = MathF.Max(accSz.X, badgeW);
+                        if (r.StarRating > 0.0)
+                        {
+                            string srStr = string.Create(CultureInfo.InvariantCulture, $"{r.StarRating:0.00}");
+                            var srSz = ImGui.CalcTextSize(srStr);
+                            float starR = UiTheme.S(4.5f);
+                            float srPillW = MathF.Ceiling(srSz.X) + starR * 2f + UiTheme.S(14f);
+                            float srRight = modRectMin.X - UiTheme.S(6f);
+                            var srMin = new Vector2(MathF.Floor(srRight - srPillW), modRectMin.Y);
+                            var srMax = new Vector2(srRight, modRectMax.Y);
+                            var srCol = UiTheme.StarRatingColor(r.StarRating);
+                            dl.AddRectFilled(srMin, srMax, UiTheme.Col32(srCol with { W = 0.16f }), UiTheme.S(4f));
+                            UiTheme.DrawStarIcon(dl, new Vector2(srMin.X + UiTheme.S(6f) + starR, MathF.Floor((srMin.Y + srMax.Y) * 0.5f)), starR, UiTheme.Col32(srCol));
+                            dl.AddText(new Vector2(MathF.Floor(srMin.X + UiTheme.S(6f) + starR * 2f + UiTheme.S(4f)), MathF.Floor(srMin.Y + UiTheme.S(1f))), UiTheme.Col32(srCol), srStr);
+                            rightBlockW = MathF.Max(rightBlockW, badgeW + UiTheme.S(6f) + srPillW);
+                        }
+
+                        float maxTextX = MathF.Floor(rightX - rightBlockW - UiTheme.S(14f));
+                        dl.PushClipRect(rowPos + new Vector2(UiTheme.S(12f), 0), new Vector2(maxTextX, rowPos.Y + rowH), true);
+                        dl.AddText(new Vector2(MathF.Floor(rowPos.X + UiTheme.S(12f)), MathF.Floor(rowPos.Y + UiTheme.S(6f))), UiTheme.Col32(UiTheme.TextPrimary), r.BeatmapTitle);
+                        dl.AddText(new Vector2(MathF.Floor(rowPos.X + UiTheme.S(12f)), MathF.Floor(rowPos.Y + UiTheme.S(27f))), UiTheme.Col32(UiTheme.TextSecondary), $"{r.PlayerName}  ·  {r.MaxCombo}x  ·  {r.Timestamp.ToLocalTime():dd.MM.yyyy}");
+                        dl.PopClipRect();
+                    }
                 }
-
-                bool selected = i == _selectedReplayIndex;
-                var rowPos = ImGui.GetCursorScreenPos();
-                float rowW = ImGui.GetContentRegionAvail().X;
-
-                ImGui.PushID(i);
-                bool clicked = ImGui.InvisibleButton("##Row", new Vector2(rowW, rowH));
-                bool hovered = ImGui.IsItemHovered();
-                ImGui.PopID();
-
-                if (clicked) SelectReplayFromLibrary(i);
-
-                var rowBg = selected ? UiTheme.AccentPink with { W = 0.16f }
-                    : hovered ? UiTheme.BgCardHover
-                    : UiTheme.Hex(0x161A25, 0.75f);
-                dl.AddRectFilled(rowPos, rowPos + new Vector2(rowW, rowH), UiTheme.Col32(rowBg), rowRounding);
-
-                if (selected)
-                {
-                    dl.AddRectFilled(
-                        rowPos + new Vector2(0, selBarInset),
-                        rowPos + new Vector2(selBarW, rowH - selBarInset),
-                        UiTheme.Col32(UiTheme.AccentPink),
-                        UiTheme.S(2f));
-                }
-
-                // Title (clipped cleanly)
-                string modsStr = r.Mods.ToShortString();
-                string accStr = string.Create(CultureInfo.InvariantCulture, $"{r.Accuracy:0.00}%");
-                var accSz = ImGui.CalcTextSize(accStr);
-                var modSz = ImGui.CalcTextSize(modsStr);
-                float badgeW = modSz.X + UiTheme.S(14f);
-
-                // Right-aligned acc + star rating pill + mod pill
-                float rightX = MathF.Floor(rowPos.X + rowW - UiTheme.S(10f));
-                dl.AddText(new Vector2(MathF.Floor(rightX - accSz.X), MathF.Floor(rowPos.Y + UiTheme.S(6f))), UiTheme.Col32(UiTheme.TextPrimary), accStr);
-
-                Vector4 modCol = modsStr == "NM" ? UiTheme.TextMuted : UiTheme.AccentCyan;
-                float modPillH = MathF.Ceiling(modSz.Y) + UiTheme.S(2f);
-                var modRectMin = new Vector2(MathF.Floor(rightX - badgeW), MathF.Floor(rowPos.Y + rowH - modPillH - UiTheme.S(5f)));
-                var modRectMax = new Vector2(rightX, modRectMin.Y + modPillH);
-                dl.AddRectFilled(modRectMin, modRectMax, UiTheme.Col32(modCol with { W = 0.18f }), UiTheme.S(4f));
-                dl.AddText(new Vector2(MathF.Floor(modRectMin.X + UiTheme.S(7f)), MathF.Floor(modRectMin.Y + UiTheme.S(1f))), UiTheme.Col32(modCol), modsStr);
-
-                float rightBlockW = MathF.Max(accSz.X, badgeW);
-                if (r.StarRating > 0.0)
-                {
-                    string srStr = string.Create(CultureInfo.InvariantCulture, $"{r.StarRating:0.00}");
-                    var srSz = ImGui.CalcTextSize(srStr);
-                    float starR = UiTheme.S(4.5f);
-                    float srPillW = MathF.Ceiling(srSz.X) + starR * 2f + UiTheme.S(14f);
-                    float srRight = modRectMin.X - UiTheme.S(6f);
-                    var srMin = new Vector2(MathF.Floor(srRight - srPillW), modRectMin.Y);
-                    var srMax = new Vector2(srRight, modRectMax.Y);
-                    var srCol = UiTheme.StarRatingColor(r.StarRating);
-                    dl.AddRectFilled(srMin, srMax, UiTheme.Col32(srCol with { W = 0.16f }), UiTheme.S(4f));
-                    UiTheme.DrawStarIcon(dl, new Vector2(srMin.X + UiTheme.S(6f) + starR, MathF.Floor((srMin.Y + srMax.Y) * 0.5f)), starR, UiTheme.Col32(srCol));
-                    dl.AddText(new Vector2(MathF.Floor(srMin.X + UiTheme.S(6f) + starR * 2f + UiTheme.S(4f)), MathF.Floor(srMin.Y + UiTheme.S(1f))), UiTheme.Col32(srCol), srStr);
-                    rightBlockW = MathF.Max(rightBlockW, badgeW + UiTheme.S(6f) + srPillW);
-                }
-
-                // Left-aligned clipped map title + player subtitle
-                float maxTextX = MathF.Floor(rightX - rightBlockW - UiTheme.S(14f));
-                dl.PushClipRect(rowPos + new Vector2(UiTheme.S(12f), 0), new Vector2(maxTextX, rowPos.Y + rowH), true);
-                dl.AddText(new Vector2(MathF.Floor(rowPos.X + UiTheme.S(12f)), MathF.Floor(rowPos.Y + UiTheme.S(6f))), UiTheme.Col32(UiTheme.TextPrimary), r.BeatmapTitle);
-                dl.AddText(new Vector2(MathF.Floor(rowPos.X + UiTheme.S(12f)), MathF.Floor(rowPos.Y + UiTheme.S(27f))), UiTheme.Col32(UiTheme.TextSecondary), $"{r.PlayerName}  ·  {r.MaxCombo}x  ·  {r.Timestamp.ToLocalTime():dd.MM.yyyy}");
-                dl.PopClipRect();
-
-                ImGui.Dummy(new Vector2(0, UiTheme.S(2f)));
+                clipper.End();
+                ImGuiNative.ImGuiListClipper_destroy(rawClipper);
             }
+            ImGui.PopStyleVar();
         }
         ImGui.EndChild();
         ImGui.PopStyleVar();
@@ -1108,14 +1295,14 @@ public sealed class LauncherApp : IDisposable
         ImGui.SameLine();
         DrawMiniCountTile("##C50", "50", _selectedReplay.Count50, UiTheme.AccentOrange, qW);
         ImGui.SameLine();
-        DrawMiniCountTile("##CMiss", "MISS", _selectedReplay.CountMiss, UiTheme.AccentRed, qW);
+        DrawMiniCountTile("##CMiss", L10n.TileMissLabel, _selectedReplay.CountMiss, UiTheme.AccentRed, qW);
 
         ImGui.Spacing();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelScore(_selectedReplay.TotalScore));
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelDate(_selectedReplay.Timestamp.ToLocalTime()));
         ImGui.Spacing();
 
-        bool hasMap = !string.IsNullOrEmpty(_selectedReplayBeatmapPath) && File.Exists(_selectedReplayBeatmapPath);
+        bool hasMap = _selectedBeatmapExists;
         if (hasMap)
             UiTheme.DrawBadge(L10n.BadgeMapFound, UiTheme.AccentGreen with { W = 0.16f }, UiTheme.AccentGreen);
         else
@@ -1226,19 +1413,100 @@ public sealed class LauncherApp : IDisposable
         UiTheme.EndCard();
     }
 
+    private static string GetSortLabel(ReplaySortMode mode) => mode switch
+    {
+        ReplaySortMode.AccuracyDesc => L10n.SortAccuracy,
+        ReplaySortMode.StarsDesc => L10n.SortStars,
+        ReplaySortMode.TitleAsc => L10n.SortTitle,
+        _ => L10n.SortDate
+    };
+
+    private void EnsureFilteredReplayIndices()
+    {
+        if (_builtReplayRevision == _libraryRevision &&
+            string.Equals(_cachedReplayFilter, _replayFilter, StringComparison.Ordinal) &&
+            _cachedReplaySort == _replaySort)
+        {
+            return;
+        }
+
+        _builtReplayRevision = _libraryRevision;
+        _cachedReplayFilter = _replayFilter;
+        _cachedReplaySort = _replaySort;
+        _filteredReplayIndices.Clear();
+
+        var replays = _library.Replays;
+        for (int i = 0; i < replays.Count; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(_replayFilter))
+            {
+                var r = replays[i];
+                bool match = r.BeatmapTitle.Contains(_replayFilter, StringComparison.OrdinalIgnoreCase) ||
+                             r.PlayerName.Contains(_replayFilter, StringComparison.OrdinalIgnoreCase) ||
+                             r.Mods.ToShortString().Contains(_replayFilter, StringComparison.OrdinalIgnoreCase);
+                if (!match) continue;
+            }
+            _filteredReplayIndices.Add(i);
+        }
+
+        switch (_replaySort)
+        {
+            case ReplaySortMode.AccuracyDesc:
+                _filteredReplayIndices.Sort((a, b) => replays[b].Accuracy.CompareTo(replays[a].Accuracy));
+                break;
+            case ReplaySortMode.StarsDesc:
+                _filteredReplayIndices.Sort((a, b) => replays[b].StarRating.CompareTo(replays[a].StarRating));
+                break;
+            case ReplaySortMode.TitleAsc:
+                _filteredReplayIndices.Sort((a, b) => string.Compare(replays[a].BeatmapTitle, replays[b].BeatmapTitle, StringComparison.OrdinalIgnoreCase));
+                break;
+            default:
+                _filteredReplayIndices.Sort((a, b) => replays[b].Timestamp.CompareTo(replays[a].Timestamp));
+                break;
+        }
+    }
+
     private void DrawVideoSection()
     {
         UiTheme.SectionTitle(L10n.VideoTitle, _fonts);
 
-        // Card 1: Resolution & FPS chips
-        UiTheme.BeginAutoCard("##ResFpsCard", -1f, padding: 18f);
+        // Card 1: Quick Presets, Resolution & FPS chips
+        UiTheme.BeginAutoCard("##ResFpsCard", -1f, padding: 14f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 5f));
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelPresets);
+        ImGui.SameLine(UiTheme.S(120f));
+        (string Name, int W, int H, int Fps)[] quickPresets =
+        {
+            ("1080p 60", 1920, 1080, 60),
+            ("1080p 120", 1920, 1080, 120),
+            ("1440p 60", 2560, 1440, 60),
+            ("Shorts 9:16", 1080, 1920, 60)
+        };
+        for (int i = 0; i < quickPresets.Length; i++)
+        {
+            if (i > 0) ImGui.SameLine();
+            var p = quickPresets[i];
+            bool active = _settings.VideoWidth == p.W && _settings.VideoHeight == p.H && _settings.Fps == p.Fps;
+            if (UiTheme.ChipButton($"{p.Name}##QP_{i}", active, 118f, 28f))
+            {
+                _settings.VideoWidth = p.W;
+                _settings.VideoHeight = p.H;
+                _settings.Fps = p.Fps;
+                SyncPresetIndicesFromSettings();
+                _settings.Save();
+            }
+        }
+
+        ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelResolution);
-        ImGui.Spacing();
+        ImGui.SameLine(UiTheme.S(120f));
         for (int i = 0; i <= FixedResPresets.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
             string label = i < FixedResPresets.Length ? FixedResPresets[i].Label : $"{L10n.ResCustom}##ResCustom";
-            if (UiTheme.ChipButton(label, _resPresetIndex == i, 108f))
+            if (UiTheme.ChipButton(label, _resPresetIndex == i, 94f, 28f))
             {
                 _resPresetIndex = i;
                 if (i < FixedResPresets.Length)
@@ -1251,72 +1519,149 @@ public sealed class LauncherApp : IDisposable
         }
         if (_resPresetIndex == FixedResPresets.Length)
         {
-            ImGui.Spacing();
             int w = _settings.VideoWidth, h = _settings.VideoHeight;
-            ImGui.SetNextItemWidth(UiTheme.S(130f));
-            if (ImGui.InputInt($"{L10n.LabelWidth}##ResW", ref w)) { _settings.VideoWidth = Math.Clamp(w, 320, 7680); _settings.Save(); }
+            ImGui.SetNextItemWidth(UiTheme.S(124f));
+            if (ImGui.InputInt($"{L10n.LabelWidth}##ResW", ref w)) _settings.VideoWidth = Math.Clamp(w, 320, 7680) & ~1;
+            if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(UiTheme.S(130f));
-            if (ImGui.InputInt($"{L10n.LabelHeight}##ResH", ref h)) { _settings.VideoHeight = Math.Clamp(h, 240, 4320); _settings.Save(); }
+            ImGui.SetNextItemWidth(UiTheme.S(124f));
+            if (ImGui.InputInt($"{L10n.LabelHeight}##ResH", ref h)) _settings.VideoHeight = Math.Clamp(h, 240, 4320) & ~1;
+            if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
         }
 
-        ImGui.Spacing();
+        ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelFps);
-        ImGui.Spacing();
+        ImGui.SameLine(UiTheme.S(120f));
         for (int i = 0; i < FpsPresets.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
             int f = FpsPresets[i];
-            if (UiTheme.ChipButton($"{f} FPS", _settings.Fps == f, 108f))
+            if (UiTheme.ChipButton($"{f} FPS", _settings.Fps == f, 94f, 28f))
             {
                 _settings.Fps = f;
                 _settings.Save();
             }
         }
+        ImGui.PopStyleVar();
         UiTheme.EndCard();
 
         ImGui.Spacing();
 
-        // Card 2: Codec, Quality & Output path
-        UiTheme.BeginAutoCard("##CodecCard", -1f, padding: 18f);
-        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelCodecQuality);
-        ImGui.Spacing();
+        // Middle 2-column row: Left = Codec & Motion Blur, Right = Batch Queue
+        float colGap = UiTheme.S(12f);
+        float leftCardW = MathF.Floor((ImGui.GetContentRegionAvail().X - colGap) * 0.52f);
+        float midCardH = UiTheme.S(204f);
 
-        var codecOptions = new[]
+        UiTheme.BeginCard("##CodecCard", new Vector2(leftCardW, midCardH), padding: 14f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 6f));
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelCodecQuality);
+
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.BeginCombo("##CodecCombo", L10n.CodecShort(_settings.Codec)))
         {
-            VideoCodecType.AutoNvenc,
-            VideoCodecType.H264Nvenc,
-            VideoCodecType.HevcNvenc,
-            VideoCodecType.LibX264
-        };
-        for (int i = 0; i < codecOptions.Length; i++)
+            foreach (VideoCodecType cType in Enum.GetValues<VideoCodecType>())
+            {
+                bool sel = _settings.Codec == cType;
+                if (ImGui.Selectable($"{L10n.CodecShort(cType)}##CodecOpt_{cType}", sel))
+                {
+                    _settings.Codec = cType;
+                    _settings.Save();
+                }
+            }
+            ImGui.EndCombo();
+        }
+
+        int cq = _settings.Quality;
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.SliderInt("##Quality", ref cq, 12, 32, $"{L10n.SliderQuality}: %d"))
+            _settings.Quality = cq;
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            _settings.Save();
+
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelMotionBlur);
+        int[] blurOptions = { 1, 2, 4, 8 };
+        float blurAvail = ImGui.GetContentRegionAvail().X;
+        float blurW = MathF.Floor((blurAvail - UiTheme.S(24f)) / (4f * UiTheme.Scale));
+        for (int i = 0; i < blurOptions.Length; i++)
         {
             if (i > 0) ImGui.SameLine();
-            var cType = codecOptions[i];
-            if (UiTheme.ChipButton($"{L10n.CodecShort(cType)}##Codec_{cType}", _settings.Codec == cType, 136f))
+            int b = blurOptions[i];
+            string bLabel = b == 1 ? $"{L10n.MotionBlurOff}##MB_{b}" : $"{b}x##MB_{b}";
+            if (UiTheme.ChipButton(bLabel, _settings.MotionBlurSamples == b, blurW, 28f))
             {
-                _settings.Codec = cType;
+                _settings.MotionBlurSamples = b;
                 _settings.Save();
             }
         }
+        ImGui.PopStyleVar();
+        UiTheme.EndCard();
 
-        ImGui.Spacing();
-        int cq = _settings.Quality;
-        ImGui.SetNextItemWidth(UiTheme.S(320f));
-        if (ImGui.SliderInt($"{L10n.SliderQuality}##Quality", ref cq, 12, 32))
+        ImGui.SameLine();
+
+        // Right card: Batch Render Queue
+        UiTheme.BeginCard("##QueueCard", new Vector2(0, midCardH), padding: 14f);
+        float qRightBtnsW = UiTheme.S(168f);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.QueueTitle(_renderQueue.Count));
+        ImGui.SameLine(MathF.Max(UiTheme.S(120f), ImGui.GetContentRegionAvail().X - qRightBtnsW));
+
+        bool canAddQueue = _selectedReplay != null && _selectedBeatmapExists && _mode == AppMode.Launcher;
+        ImGui.BeginDisabled(!canAddQueue);
+        if (UiTheme.SecondaryButton($"{L10n.BtnAddToQueue}##AddQ", UiTheme.S(86f, 26f)))
+            AddCurrentReplayToQueue();
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.BeginDisabled(_renderQueue.Count == 0 || _mode != AppMode.Launcher);
+        if (UiTheme.Button($"{L10n.BtnClearQueue}##ClrQ", UiTheme.S(72f, 26f)))
+            _renderQueue.Clear();
+        ImGui.EndDisabled();
+
+        float listH = MathF.Max(UiTheme.S(60f), midCardH - UiTheme.S(102f));
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.Hex(0x131620));
+        ImGui.BeginChild("##QueueList", new Vector2(-1, listH), ImGuiChildFlags.Border);
+        if (_renderQueue.Count == 0)
         {
-            _settings.Quality = cq;
-            _settings.Save();
+            ImGui.TextWrapped(L10n.QueueEmpty);
         }
+        else
+        {
+            int removeIdx = -1;
+            for (int i = 0; i < _renderQueue.Count; i++)
+            {
+                var item = _renderQueue[i];
+                ImGui.PushID(i);
+                float rmW = UiTheme.S(26f);
+                ImGui.AlignTextToFramePadding();
+                float txtW = MathF.Max(UiTheme.S(60f), ImGui.GetContentRegionAvail().X - rmW - UiTheme.S(8f));
+                ImGui.TextUnformatted($"{i + 1}. {item.DisplayLabel}");
+                ImGui.SameLine(MathF.Max(UiTheme.S(80f), ImGui.GetWindowWidth() - rmW - UiTheme.S(10f)));
+                if (ImGui.SmallButton("×##RmQ"))
+                    removeIdx = i;
+                ImGui.PopID();
+            }
+            if (removeIdx >= 0)
+                _renderQueue.RemoveAt(removeIdx);
+        }
+        ImGui.EndChild();
+        ImGui.PopStyleColor();
+
+        ImGui.BeginDisabled(_renderQueue.Count == 0 || _mode != AppMode.Launcher);
+        if (UiTheme.PrimaryButton($"{L10n.BtnRenderQueue(_renderQueue.Count)}##RunQ", new Vector2(-1, UiTheme.S(30f))))
+            StartBatchQueue();
+        ImGui.EndDisabled();
+        UiTheme.EndCard();
 
         ImGui.Spacing();
+
+        // Bottom Card: Output folder & file
+        UiTheme.BeginAutoCard("##OutputCard", -1f, padding: 14f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 5f));
         string outDir = _settings.OutputFolder;
-        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(175f)));
+        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(195f)));
         if (ImGui.InputText($"{L10n.LabelOutputFolder}##OutDir", ref outDir, 512))
-        {
             _settings.OutputFolder = outDir;
+        if (ImGui.IsItemDeactivatedAfterEdit())
             _settings.Save();
-        }
         ImGui.SameLine();
         if (ImGui.Button($"{L10n.BtnChooseFolder}##ChooseOutDir", new Vector2(UiTheme.S(106f), 0)))
         {
@@ -1327,8 +1672,9 @@ public sealed class LauncherApp : IDisposable
                 _settings.Save();
             }
         }
-        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(175f)));
+        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X - UiTheme.S(195f)));
         ImGui.InputText($"{L10n.LabelOutputFile}##OutFile", ref _outputFileName, 256);
+        ImGui.PopStyleVar();
         UiTheme.EndCard();
     }
 
@@ -1337,43 +1683,74 @@ public sealed class LauncherApp : IDisposable
         UiTheme.SectionTitle(L10n.VisualsTitle, _fonts);
 
         float halfW = MathF.Floor((ImGui.GetContentRegionAvail().X - UiTheme.S(12f)) * 0.5f);
-        float topCardH = UiTheme.S(294f);
+        float topCardH = UiTheme.S(306f);
 
         // Top-left card: Playfield visuals (non-scrolling)
-        UiTheme.BeginCard("##PlayfieldCard", new Vector2(halfW, topCardH), padding: 16f);
+        UiTheme.BeginCard("##PlayfieldCard", new Vector2(halfW, topCardH), padding: 14f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 6f));
         ImGui.TextColored(UiTheme.TextSecondary, L10n.CardPlayfield);
-        ImGui.Spacing();
 
         float dim = _settings.BackgroundDim * 100f;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##Dim", ref dim, 0f, 100f, L10n.SliderBgDim)) { _settings.BackgroundDim = dim / 100f; _settings.Save(); }
+        if (ImGui.SliderFloat("##Dim", ref dim, 0f, 100f, L10n.SliderBgDim)) _settings.BackgroundDim = dim / 100f;
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
+
+        float sliderOp = _settings.SliderBodyOpacity * 100f;
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.SliderFloat("##SliderOpacity", ref sliderOp, 0f, 100f, L10n.SliderBodyOpacity)) _settings.SliderBodyOpacity = sliderOp / 100f;
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
 
         float cSz = _settings.CursorSize;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##CursorSz", ref cSz, 0.5f, 2.0f, L10n.SliderCursorSize)) { _settings.CursorSize = cSz; _settings.Save(); }
+        if (ImGui.SliderFloat("##CursorSz", ref cSz, 0.5f, 2.0f, L10n.SliderCursorSize)) _settings.CursorSize = cSz;
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
 
         float trail = _settings.CursorTrailLength;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##Trail", ref trail, 0f, 2.0f, L10n.SliderCursorTrail)) { _settings.CursorTrailLength = trail; _settings.Save(); }
+        if (ImGui.SliderFloat("##Trail", ref trail, 0f, 2.0f, L10n.SliderCursorTrail)) _settings.CursorTrailLength = trail;
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrailStyle);
+        ImGui.SameLine();
+        float availTrail = ImGui.GetContentRegionAvail().X;
+        float chipW = MathF.Floor((availTrail - UiTheme.S(8f)) * 0.5f);
+        if (UiTheme.ChipButton($"{L10n.TrailOsuAuthentic}##TrailAuth", _settings.TrailStyle == CursorTrailStyle.OsuAuthentic, chipW, 28f))
+        {
+            _settings.TrailStyle = CursorTrailStyle.OsuAuthentic;
+            _settings.Save();
+        }
+        ImGui.SameLine();
+        if (UiTheme.ChipButton($"{L10n.TrailContinuous}##TrailCont", _settings.TrailStyle == CursorTrailStyle.SmoothContinuous, chipW, 28f))
+        {
+            _settings.TrailStyle = CursorTrailStyle.SmoothContinuous;
+            _settings.Save();
+        }
 
         bool snake = _settings.SnakingSliders;
         if (ImGui.Checkbox($"{L10n.ChkSnakingSliders}##Snake", ref snake)) { _settings.SnakingSliders = snake; _settings.Save(); }
+        ImGui.SameLine(halfW * 0.50f);
+        bool snakeOut = _settings.SnakingOutSliders;
+        if (ImGui.Checkbox($"{L10n.ChkSnakingOutSliders}##SnakeOut", ref snakeOut)) { _settings.SnakingOutSliders = snakeOut; _settings.Save(); }
+        ImGui.PopStyleVar();
         UiTheme.EndCard();
 
         ImGui.SameLine();
 
         // Top-right card: Audio volumes + Profile defaults + Startup update check (non-scrolling)
-        UiTheme.BeginCard("##AudioCard", new Vector2(0, topCardH), padding: 16f);
+        UiTheme.BeginCard("##AudioCard", new Vector2(0, topCardH), padding: 14f);
         UiTheme.Text(UiTheme.TextSecondary, L10n.CardAudioProfile);
         ImGui.Spacing();
 
         float mus = _settings.MusicVolume * 100f;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##MusicVol", ref mus, 0f, 100f, L10n.SliderMusicVol)) { _settings.MusicVolume = mus / 100f; _settings.Save(); }
+        if (ImGui.SliderFloat("##MusicVol", ref mus, 0f, 100f, L10n.SliderMusicVol)) _settings.MusicVolume = mus / 100f;
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
 
         float hs = _settings.HitsoundVolume * 100f;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.SliderFloat("##HsVol", ref hs, 0f, 100f, L10n.SliderHitsoundVol)) { _settings.HitsoundVolume = hs / 100f; _settings.Save(); }
+        if (ImGui.SliderFloat("##HsVol", ref hs, 0f, 100f, L10n.SliderHitsoundVol)) _settings.HitsoundVolume = hs / 100f;
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
 
         ImGui.Spacing();
         float cardInnerW = MathF.Floor(ImGui.GetContentRegionAvail().X);
@@ -1417,13 +1794,12 @@ public sealed class LauncherApp : IDisposable
         ImGui.Spacing();
 
         // Bottom card: HUD toggles in 3 neat columns (auto-resized, never scrolls)
-        UiTheme.BeginAutoCard("##HudCard", -1f, padding: 16f);
+        UiTheme.BeginAutoCard("##HudCard", -1f, padding: 14f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 5f));
         ImGui.TextColored(UiTheme.TextSecondary, L10n.CardHud);
-        ImGui.Spacing();
 
         CheckboxSetting($"{L10n.ChkShowHud}##ShowHud", () => _settings.ShowHud, v => _settings.ShowHud = v);
         ImGui.Separator();
-        ImGui.Spacing();
 
         ImGui.BeginDisabled(!_settings.ShowHud);
         if (ImGui.BeginTable("##HudGrid", 3, ImGuiTableFlags.SizingStretchSame))
@@ -1438,15 +1814,18 @@ public sealed class LauncherApp : IDisposable
             CheckboxSetting($"{L10n.ChkHitError}##HudHitErr", () => _settings.ShowHitError, v => _settings.ShowHitError = v);
             CheckboxSetting($"{L10n.ChkKeyOverlay}##HudKeys", () => _settings.ShowKeyOverlay, v => _settings.ShowKeyOverlay = v);
             CheckboxSetting($"{L10n.ChkLivePp}##HudPp", () => _settings.ShowLivePp, v => _settings.ShowLivePp = v);
+            CheckboxSetting($"{L10n.ChkStrainGraph}##HudStrain", () => _settings.ShowStrainGraph, v => _settings.ShowStrainGraph = v);
 
             ImGui.TableNextColumn();
             CheckboxSetting($"{L10n.ChkMods}##HudMods", () => _settings.ShowMods, v => _settings.ShowMods = v);
             CheckboxSetting($"{L10n.ChkPlayerName}##HudPlayer", () => _settings.ShowPlayerName, v => _settings.ShowPlayerName = v);
             CheckboxSetting($"{L10n.ChkProgressBar}##HudProg", () => _settings.ShowProgressBar, v => _settings.ShowProgressBar = v);
+            CheckboxSetting($"{L10n.ChkHitCounters}##HudCounters", () => _settings.ShowHitCounters, v => _settings.ShowHitCounters = v);
 
             ImGui.EndTable();
         }
         ImGui.EndDisabled();
+        ImGui.PopStyleVar();
         UiTheme.EndCard();
     }
 
@@ -1473,6 +1852,10 @@ public sealed class LauncherApp : IDisposable
             var exp = _exporter!;
             if (!exp.IsCompleted && !exp.IsCancelled)
             {
+                if (_isRenderingQueue)
+                {
+                    ImGui.TextColored(UiTheme.AccentPink, L10n.QueueItemProgress(_queueCurrentIndex, _queueTotalCount));
+                }
                 ImGui.TextColored(UiTheme.TextSecondary, L10n.ExportCodecLine(exp.CodecUsed, exp.Width, exp.Height, exp.Fps));
                 ImGui.Spacing();
                 ImGui.ProgressBar((float)exp.Progress, new Vector2(-1, UiTheme.S(26f)),
@@ -1500,21 +1883,183 @@ public sealed class LauncherApp : IDisposable
                 ImGui.TextWrapped(exp.OutputPath);
                 ImGui.Spacing();
                 if (UiTheme.PrimaryButton($"{L10n.BtnOpenVideo}##OpenVideo", UiTheme.S(150f, 34f)))
-                    Process.Start(new ProcessStartInfo(exp.OutputPath) { UseShellExecute = true });
+                {
+                    try { Process.Start(new ProcessStartInfo(exp.OutputPath) { UseShellExecute = true }); }
+                    catch (Exception ex) { _errorMessage = ex.Message; }
+                }
                 ImGui.SameLine();
                 if (UiTheme.SecondaryButton($"{L10n.BtnOpenFolder}##OpenFolder", UiTheme.S(150f, 34f)))
-                    Process.Start("explorer.exe", $"/select,\"{exp.OutputPath}\"");
+                {
+                    try { Process.Start("explorer.exe", $"/select,\"{exp.OutputPath}\""); }
+                    catch (Exception ex) { _errorMessage = ex.Message; }
+                }
                 ImGui.SameLine();
                 if (ImGui.Button($"{L10n.BtnClose}##CloseExportDone", UiTheme.S(110f, 34f)))
                     CleanupExport(deletePartial: false);
             }
             ImGui.EndPopup();
+
+            if (!open && _exporter != null)
+            {
+                if (!exp.IsCompleted && !exp.IsCancelled)
+                {
+                    exp.Cancel();
+                    CleanupExport(deletePartial: true);
+                }
+                else
+                {
+                    CleanupExport(deletePartial: false);
+                }
+            }
         }
+        else if (!open && _exporter != null)
+        {
+            var exp = _exporter;
+            if (!exp.IsCompleted && !exp.IsCancelled)
+            {
+                exp.Cancel();
+                CleanupExport(deletePartial: true);
+            }
+            else
+            {
+                CleanupExport(deletePartial: false);
+            }
+        }
+    }
+
+    private void AddCurrentReplayToQueue()
+    {
+        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplay.FilePath) || string.IsNullOrEmpty(_selectedReplayBeatmapPath))
+            return;
+
+        string fileName = string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName;
+        if (!fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) fileName += ".mp4";
+        string baseOut = Path.Combine(_settings.OutputFolder, fileName);
+        string uniqueOut = baseOut;
+        int suffix = 2;
+        while (_renderQueue.Any(q => string.Equals(q.OutputPath, uniqueOut, StringComparison.OrdinalIgnoreCase)))
+        {
+            uniqueOut = Path.Combine(
+                Path.GetDirectoryName(baseOut) ?? _settings.OutputFolder,
+                $"{Path.GetFileNameWithoutExtension(baseOut)}_{suffix}{Path.GetExtension(baseOut)}");
+            suffix++;
+        }
+
+        string blurSuffix = _settings.MotionBlurSamples > 1 ? $" · {_settings.MotionBlurSamples}x" : string.Empty;
+        string label = $"{_selectedReplay.PlayerName} - {_selectedReplayTitle} ({_settings.VideoHeight}p{_settings.Fps}{blurSuffix})";
+        _renderQueue.Add(new RenderQueueItem(
+            _selectedReplay.FilePath,
+            _selectedReplayBeatmapPath,
+            label,
+            _settings.SelectedSkin,
+            _settings.VideoWidth,
+            _settings.VideoHeight,
+            _settings.Fps,
+            _settings.Codec,
+            _settings.Quality,
+            _settings.MotionBlurSamples,
+            uniqueOut));
+    }
+
+    private void StartBatchQueue()
+    {
+        if (_renderQueue.Count == 0 || _mode != AppMode.Launcher) return;
+        _activeQueueRun.Clear();
+        foreach (var item in _renderQueue)
+            _activeQueueRun.Enqueue(item);
+        _isRenderingQueue = true;
+        _queueCurrentIndex = 0;
+        _queueTotalCount = _activeQueueRun.Count;
+        StartNextQueueItem();
+    }
+
+    private void StartNextQueueItem()
+    {
+        if (_activeQueueRun.Count == 0)
+        {
+            _isRenderingQueue = false;
+            _mode = AppMode.Launcher;
+            return;
+        }
+
+        var item = _activeQueueRun.Dequeue();
+        _queueCurrentIndex++;
+        _mode = AppMode.Preparing;
+        _pendingActionIsExport = true;
+        _prepareStatus = $"{L10n.QueueItemProgress(_queueCurrentIndex, _queueTotalCount)} · {L10n.StatusPreparingSession}";
+        _errorMessage = string.Empty;
+
+        string? skinDir = string.IsNullOrEmpty(item.SkinName) || string.IsNullOrEmpty(_settings.OsuPath)
+            ? null
+            : Path.Combine(_settings.OsuPath, "Skins", item.SkinName);
+
+        Task.Run(() =>
+        {
+            var replay = ReplayParser.ParseFile(item.ReplayPath);
+            var map = BeatmapParser.ParseFile(item.BeatmapPath);
+            var diff = DifficultyMods.PrepareBeatmapForMods(map, replay.Mods);
+            var sim = HitSimulator.Simulate(map, replay, diff);
+            PpTimeline.PopulatePp(map, replay.Mods, sim);
+            var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
+            var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
+                _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds,
+                skinData.Config.LayeredHitSounds);
+
+            string resolvedCodec = VideoExporter.ResolveCodec(item.Codec);
+            string wavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
+            try
+            {
+                audio.WriteWav(wavPath);
+            }
+            catch
+            {
+                try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
+                throw;
+            }
+
+            return new PreparedSession
+            {
+                Map = map,
+                Replay = replay,
+                Difficulty = diff,
+                Simulation = sim,
+                SkinData = skinData,
+                Audio = audio,
+                TempWavPath = wavPath,
+                ResolvedCodec = resolvedCodec,
+                VideoWidth = item.Width,
+                VideoHeight = item.Height,
+                Fps = item.Fps,
+                Codec = item.Codec,
+                Quality = item.Quality,
+                MotionBlurSamples = item.MotionBlurSamples,
+                OutputPath = item.OutputPath
+            };
+        }).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully)
+            {
+                lock (_sync) _pendingPrepared = t.Result;
+            }
+            else
+            {
+                string err = t.Exception?.GetBaseException().Message ?? L10n.ErrSessionPrepare;
+                _uiActions.Enqueue(() =>
+                {
+                    _isRenderingQueue = false;
+                    _activeQueueRun.Clear();
+                    _errorMessage = err;
+                    _mode = AppMode.Launcher;
+                });
+            }
+        });
     }
 
     private void StartSessionAsync(bool export)
     {
         if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplayBeatmapPath)) return;
+        _isRenderingQueue = false;
+        _activeQueueRun.Clear();
         _mode = AppMode.Preparing;
         _pendingActionIsExport = export;
         _prepareStatus = L10n.StatusPreparingSession;
@@ -1526,6 +2071,16 @@ public sealed class LauncherApp : IDisposable
             ? null
             : Path.Combine(_settings.OsuPath, "Skins", _settings.SelectedSkin);
 
+        var codecChoice = _settings.Codec;
+        int outW = _settings.VideoWidth;
+        int outH = _settings.VideoHeight;
+        int outFps = _settings.Fps;
+        int outQ = _settings.Quality;
+        int outBlur = _settings.MotionBlurSamples;
+        string fileName = string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName;
+        if (!fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) fileName += ".mp4";
+        string outPath = Path.Combine(_settings.OutputFolder, fileName);
+
         Task.Run(() =>
         {
             var map = BeatmapParser.ParseFile(mapPath);
@@ -1534,7 +2089,25 @@ public sealed class LauncherApp : IDisposable
             PpTimeline.PopulatePp(map, replay.Mods, sim);
             var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
             var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
-                _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds);
+                _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds,
+                skinData.Config.LayeredHitSounds);
+
+            string? wavPath = null;
+            string? resolvedCodec = null;
+            if (export)
+            {
+                resolvedCodec = VideoExporter.ResolveCodec(codecChoice);
+                wavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
+                try
+                {
+                    audio.WriteWav(wavPath);
+                }
+                catch
+                {
+                    try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
+                    throw;
+                }
+            }
 
             return new PreparedSession
             {
@@ -1543,24 +2116,40 @@ public sealed class LauncherApp : IDisposable
                 Difficulty = diff,
                 Simulation = sim,
                 SkinData = skinData,
-                Audio = audio
+                Audio = audio,
+                TempWavPath = wavPath,
+                ResolvedCodec = resolvedCodec,
+                VideoWidth = outW,
+                VideoHeight = outH,
+                Fps = outFps,
+                Codec = codecChoice,
+                Quality = outQ,
+                MotionBlurSamples = outBlur,
+                OutputPath = outPath
             };
         }).ContinueWith(t =>
         {
             if (t.IsCompletedSuccessfully)
             {
-                lock (this) _pendingPrepared = t.Result;
+                lock (_sync) _pendingPrepared = t.Result;
             }
             else
             {
-                _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.ErrSessionPrepare;
-                _mode = AppMode.Launcher;
+                string err = t.Exception?.GetBaseException().Message ?? L10n.ErrSessionPrepare;
+                _uiActions.Enqueue(() =>
+                {
+                    _errorMessage = err;
+                    _mode = AppMode.Launcher;
+                });
             }
         });
     }
 
     public void PumpPendingActivation()
     {
+        while (_uiActions.TryDequeue(out var uiAction))
+            uiAction();
+
         // Launch downloaded update installer on main thread and close cleanly
         string? installerPath = Interlocked.Exchange(ref _pendingInstallerPath, null);
         if (!string.IsNullOrEmpty(installerPath))
@@ -1581,7 +2170,7 @@ public sealed class LauncherApp : IDisposable
 
         // Upload beatmap cover thumbnail on GL thread when ready
         string? pendingBg;
-        lock (this)
+        lock (_sync)
         {
             pendingBg = _pendingCardBgImagePath;
             _pendingCardBgImagePath = null;
@@ -1593,7 +2182,7 @@ public sealed class LauncherApp : IDisposable
         }
 
         PreparedSession? session;
-        lock (this)
+        lock (_sync)
         {
             session = _pendingPrepared;
             _pendingPrepared = null;
@@ -1616,16 +2205,39 @@ public sealed class LauncherApp : IDisposable
 
         if (_pendingActionIsExport)
         {
-            string fileName = string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName;
-            if (!fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) fileName += ".mp4";
-            string outPath = Path.Combine(_settings.OutputFolder, fileName);
+            string outPath = !string.IsNullOrEmpty(session.OutputPath)
+                ? session.OutputPath
+                : Path.Combine(_settings.OutputFolder, string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName);
             _lastExportedFile = outPath;
-            _window.VSync = false;
-            _exporter = new VideoExporter(
-                _gl, _scene, session.Audio,
-                _settings.VideoWidth, _settings.VideoHeight, _settings.Fps,
-                _settings.Codec, _settings.Quality, outPath);
-            _mode = AppMode.Exporting;
+            try
+            {
+                _exporter = new VideoExporter(
+                    _gl, _scene, session.Audio,
+                    session.VideoWidth > 0 ? session.VideoWidth : _settings.VideoWidth,
+                    session.VideoHeight > 0 ? session.VideoHeight : _settings.VideoHeight,
+                    session.Fps > 0 ? session.Fps : _settings.Fps,
+                    session.Codec,
+                    session.Quality > 0 ? session.Quality : _settings.Quality,
+                    outPath,
+                    preWrittenWavPath: session.TempWavPath,
+                    preResolvedCodec: session.ResolvedCodec,
+                    motionBlurSamples: session.MotionBlurSamples > 0 ? session.MotionBlurSamples : _settings.MotionBlurSamples);
+                _window.VSync = false;
+                _mode = AppMode.Exporting;
+            }
+            catch (Exception ex)
+            {
+                if (!string.IsNullOrEmpty(session.TempWavPath))
+                {
+                    try { if (File.Exists(session.TempWavPath)) File.Delete(session.TempWavPath); } catch { }
+                }
+                _exporter = null;
+                _window.VSync = true;
+                _isRenderingQueue = false;
+                _activeQueueRun.Clear();
+                _errorMessage = ex.Message;
+                _mode = AppMode.Launcher;
+            }
         }
         else
         {
@@ -1638,6 +2250,7 @@ public sealed class LauncherApp : IDisposable
 
     private void ExitPreview()
     {
+        _isScrubbingPreview = false;
         _previewPlayer?.Dispose();
         _previewPlayer = null;
         _mode = AppMode.Launcher;
@@ -1645,6 +2258,8 @@ public sealed class LauncherApp : IDisposable
 
     private void CleanupExport(bool deletePartial)
     {
+        _isRenderingQueue = false;
+        _activeQueueRun.Clear();
         _exporter?.Dispose();
         _exporter = null;
         _window.VSync = true;

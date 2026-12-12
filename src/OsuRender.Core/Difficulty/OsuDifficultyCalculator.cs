@@ -17,7 +17,7 @@ public static class OsuDifficultyCalculator
 
     public static double CalculateRateAdjustedOverallDifficulty(double overallDifficulty, double clockRate)
     {
-        double hitWindowGreat = (79.5 - 6.0 * overallDifficulty) / clockRate;
+        double hitWindowGreat = (Math.Floor(80.0 - 6.0 * overallDifficulty) - 0.5) / clockRate;
         return (79.5 - hitWindowGreat) / 6.0;
     }
 
@@ -44,7 +44,14 @@ public static class OsuDifficultyCalculator
             flashlight?.Process(obj);
         }
 
-        return BuildAttributes(preparedMap, diff, mods, count, aim, aimWithoutSliders, speed, flashlight, includeLegacySim: objectCount == null);
+        int hitCircleCount = 0, sliderCount = 0, spinnerCount = 0, maxCombo = 0;
+        for (int i = 0; i < count; i++)
+            AccumulateObjectCounts(preparedMap.HitObjects[i], ref hitCircleCount, ref sliderCount, ref spinnerCount, ref maxCombo);
+
+        return BuildAttributes(
+            preparedMap, diff, mods, count,
+            hitCircleCount, sliderCount, spinnerCount, maxCombo,
+            aim, aimWithoutSliders, speed, flashlight, includeLegacySim: objectCount == null);
     }
 
     /// <summary>
@@ -53,12 +60,24 @@ public static class OsuDifficultyCalculator
     public static List<(int ObjectCount, OsuDifficultyAttributes Attrs)> CalculatePrefixCheckpoints(
         Beatmap preparedMap,
         Mods mods,
-        int stepObjects = 10)
+        int stepObjects = 10) =>
+        CalculatePrefixCheckpoints(preparedMap, mods, stepObjects, out _, 120);
+
+    public static List<(int ObjectCount, OsuDifficultyAttributes Attrs)> CalculatePrefixCheckpoints(
+        Beatmap preparedMap,
+        Mods mods,
+        int stepObjects,
+        out float[] strainGraph,
+        int graphBuckets = 120)
     {
         var diff = DifficultyMods.CalculateDifficulty(preparedMap, mods);
         int total = preparedMap.HitObjects.Count;
         var list = new List<(int, OsuDifficultyAttributes)>();
-        if (total == 0) return list;
+        if (total == 0)
+        {
+            strainGraph = Array.Empty<float>();
+            return list;
+        }
 
         var aim = new AimSkill(mods, includeSliders: true);
         var aimWithoutSliders = new AimSkill(mods, includeSliders: false);
@@ -67,8 +86,14 @@ public static class OsuDifficultyCalculator
 
         var diffObjects = BuildDifficultyHitObjects(preparedMap, diff, total);
 
+        int hitCircleCount = 0, sliderCount = 0, spinnerCount = 0, maxCombo = 0;
+        AccumulateObjectCounts(preparedMap.HitObjects[0], ref hitCircleCount, ref sliderCount, ref spinnerCount, ref maxCombo);
+
         // Object 1 (diffObjects hasn't started yet)
-        list.Add((1, BuildAttributes(preparedMap, diff, mods, 1, aim, aimWithoutSliders, speed, flashlight, includeLegacySim: false)));
+        list.Add((1, BuildAttributes(
+            preparedMap, diff, mods, 1,
+            hitCircleCount, sliderCount, spinnerCount, maxCombo,
+            aim, aimWithoutSliders, speed, flashlight, includeLegacySim: false)));
 
         for (int i = 0; i < diffObjects.Count; i++)
         {
@@ -79,19 +104,86 @@ public static class OsuDifficultyCalculator
             flashlight?.Process(obj);
 
             int objCount = i + 2;
-            if (objCount % stepObjects == 0 || objCount == total)
+            AccumulateObjectCounts(preparedMap.HitObjects[objCount - 1], ref hitCircleCount, ref sliderCount, ref spinnerCount, ref maxCombo);
+
+            if (objCount <= 20 || objCount % stepObjects == 0 || objCount == total)
             {
                 bool isFinal = objCount == total;
-                list.Add((objCount, BuildAttributes(preparedMap, diff, mods, objCount, aim, aimWithoutSliders, speed, flashlight, includeLegacySim: isFinal)));
+                list.Add((objCount, BuildAttributes(
+                    preparedMap, diff, mods, objCount,
+                    hitCircleCount, sliderCount, spinnerCount, maxCombo,
+                    aim, aimWithoutSliders, speed, flashlight, includeLegacySim: isFinal)));
             }
         }
 
+        strainGraph = BuildStrainGraph(aim, speed, graphBuckets);
         return list;
+    }
+
+    public static float[] ComputeStrainGraph(Beatmap preparedMap, Mods mods, int buckets = 120)
+    {
+        CalculatePrefixCheckpoints(preparedMap, mods, Math.Max(10, preparedMap.HitObjects.Count), out float[] graph, buckets);
+        return graph;
+    }
+
+    private static float[] BuildStrainGraph(AimSkill aim, SpeedSkill speed, int buckets)
+    {
+        if (buckets <= 0) return Array.Empty<float>();
+        var aimPeaks = aim.GetCurrentStrainPeaks().ToList();
+        var speedPeaks = speed.GetCurrentStrainPeaks().ToList();
+        int n = Math.Min(aimPeaks.Count, speedPeaks.Count);
+        if (n == 0) return Array.Empty<float>();
+
+        var combined = new double[n];
+        double maxPeak = 1e-6;
+        for (int i = 0; i < n; i++)
+        {
+            double v = aimPeaks[i] + speedPeaks[i];
+            combined[i] = v;
+            if (v > maxPeak) maxPeak = v;
+        }
+
+        var result = new float[buckets];
+        for (int b = 0; b < buckets; b++)
+        {
+            int i0 = b * n / buckets;
+            int i1 = Math.Max(i0 + 1, (b + 1) * n / buckets);
+            double peak = 0;
+            for (int i = i0; i < Math.Min(n, i1); i++)
+            {
+                if (combined[i] > peak) peak = combined[i];
+            }
+            result[b] = (float)(peak / maxPeak);
+        }
+        return result;
+    }
+
+    private static void AccumulateObjectCounts(
+        HitObject obj,
+        ref int hitCircleCount,
+        ref int sliderCount,
+        ref int spinnerCount,
+        ref int maxCombo)
+    {
+        if (obj is HitCircle) { hitCircleCount++; maxCombo++; }
+        else if (obj is Slider s) { sliderCount++; maxCombo += 1 + s.Ticks.Count + s.Repeats; }
+        else if (obj is Spinner) { spinnerCount++; maxCombo++; }
     }
 
     private static List<OsuDifficultyHitObject> BuildDifficultyHitObjects(Beatmap map, BeatmapDifficulty diff, int count)
     {
         var objects = new List<OsuDifficultyHitObject>(Math.Max(0, count - 1));
+        if (count < 2) return objects;
+
+        // Precompute LazyEndPosition / LazyTravelTime for HitObjects[0] so HitObjects[1] (if slider) & HitObjects[2] (Angle) are accurate
+        var firstHelper = new OsuDifficultyHitObject(
+            map.HitObjects[0],
+            map.HitObjects[0],
+            diff.ClockRate,
+            diff,
+            objects,
+            -1);
+
         for (int i = 1; i < count; i++)
         {
             objects.Add(new OsuDifficultyHitObject(
@@ -100,7 +192,8 @@ public static class OsuDifficultyCalculator
                 diff.ClockRate,
                 diff,
                 objects,
-                objects.Count));
+                objects.Count,
+                firstHelper));
         }
         return objects;
     }
@@ -110,42 +203,36 @@ public static class OsuDifficultyCalculator
         BeatmapDifficulty diff,
         Mods mods,
         int count,
+        int hitCircleCount,
+        int sliderCount,
+        int spinnerCount,
+        int maxCombo,
         AimSkill aim,
         AimSkill aimWithoutSliders,
         SpeedSkill speed,
         FlashlightSkill? flashlight,
         bool includeLegacySim)
     {
+        double aimDifficultyValue = aim.DifficultyValue();
+        double aimNoSlidersDifficultyValue = aimWithoutSliders.DifficultyValue();
+        double speedDifficultyValue = speed.DifficultyValue();
+
         double speedNotes = speed.RelevantNoteCount();
 
-        double aimDifficultStrainCount = aim.CountTopWeightedStrains();
-        double speedDifficultStrainCount = speed.CountTopWeightedStrains();
+        double aimDifficultStrainCount = aim.CountTopWeightedStrains(aimDifficultyValue);
+        double speedDifficultStrainCount = speed.CountTopWeightedStrains(speedDifficultyValue);
 
-        double aimNoSlidersTopWeightedSliderCount = aimWithoutSliders.CountTopWeightedSliders();
-        double aimNoSlidersDifficultStrainCount = aimWithoutSliders.CountTopWeightedStrains();
+        double aimNoSlidersTopWeightedSliderCount = aimWithoutSliders.CountTopWeightedSliders(aimNoSlidersDifficultyValue);
+        double aimNoSlidersDifficultStrainCount = aimWithoutSliders.CountTopWeightedStrains(aimNoSlidersDifficultyValue);
         double aimTopWeightedSliderFactor = aimNoSlidersTopWeightedSliderCount / Math.Max(1, aimNoSlidersDifficultStrainCount - aimNoSlidersTopWeightedSliderCount);
 
-        double speedTopWeightedSliderCount = speed.CountTopWeightedSliders();
+        double speedTopWeightedSliderCount = speed.CountTopWeightedSliders(speedDifficultyValue);
         double speedTopWeightedSliderFactor = speedTopWeightedSliderCount / Math.Max(1, speedDifficultStrainCount - speedTopWeightedSliderCount);
 
         double difficultSliders = aim.GetDifficultSliders();
 
         double approachRate = CalculateRateAdjustedApproachRate(diff.AR, diff.ClockRate);
         double overallDifficulty = CalculateRateAdjustedOverallDifficulty(diff.OD, diff.ClockRate);
-
-        int hitCircleCount = 0, sliderCount = 0, spinnerCount = 0;
-        int maxCombo = 0;
-        for (int i = 0; i < count; i++)
-        {
-            var obj = map.HitObjects[i];
-            if (obj is HitCircle) { hitCircleCount++; maxCombo++; }
-            else if (obj is Slider s) { sliderCount++; maxCombo += 1 + s.Ticks.Count + s.Repeats; }
-            else if (obj is Spinner) { spinnerCount++; maxCombo++; }
-        }
-
-        double aimDifficultyValue = aim.DifficultyValue();
-        double aimNoSlidersDifficultyValue = aimWithoutSliders.DifficultyValue();
-        double speedDifficultyValue = speed.DifficultyValue();
 
         double mechanicalDifficultyRating = CalculateMechanicalDifficultyRating(aimDifficultyValue, speedDifficultyValue);
         double sliderFactor = aimDifficultyValue > 0
@@ -171,7 +258,7 @@ public static class OsuDifficultyCalculator
         double nestedScorePerObject = 0, legacyBaseMult = 1, maxLegacyComboScore = 0;
         if (includeLegacySim)
         {
-            (nestedScorePerObject, legacyBaseMult, maxLegacyComboScore) = ComputeLegacyScoreMetadata(map, count);
+            (nestedScorePerObject, legacyBaseMult, maxLegacyComboScore) = ComputeLegacyScoreMetadata(map, count, diff);
         }
 
         return new OsuDifficultyAttributes
@@ -199,7 +286,7 @@ public static class OsuDifficultyCalculator
         };
     }
 
-    private static (double NestedPerObj, double BaseMult, double MaxComboScore) ComputeLegacyScoreMetadata(Beatmap map, int count)
+    private static (double NestedPerObj, double BaseMult, double MaxComboScore) ComputeLegacyScoreMetadata(Beatmap map, int count, BeatmapDifficulty diff)
     {
         if (count == 0) return (0, 1, 0);
 
@@ -237,10 +324,10 @@ public static class OsuDifficultyCalculator
             {
                 double secDur = (sp.EndTime - sp.Time) / 1000.0;
                 int totalHalfSpins = (int)(secDur * (477.0 / 60.0) * 2.0);
-                int halfSpinsReq = (int)(secDur * 3.0);
+                int halfSpinsReq = (int)(secDur * DifficultyMods.DifficultyRange(diff.OD, 3.0, 5.0, 7.5));
                 int halfSpinsBeforeBonus = halfSpinsReq + 3;
                 int fullSpins = totalHalfSpins / 2;
-                int bonusSpins = Math.Max(0, (totalHalfSpins - halfSpinsBeforeBonus) / 2 - fullSpins / 2);
+                int bonusSpins = Math.Max(0, (totalHalfSpins - halfSpinsBeforeBonus) / 2);
                 spinnerScore += 100.0 * fullSpins + 1000.0 * bonusSpins;
 
                 comboScore += (int)(Math.Max(0, combo - 1) * (300 / 25 * baseMult));

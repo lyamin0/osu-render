@@ -163,6 +163,9 @@ public static class RhythmEvaluator
     private const double rhythm_overall_multiplier = 1.0;
     private const double rhythm_ratio_multiplier = 15.0;
 
+    [ThreadStatic]
+    private static List<(Island Island, int Count)>? t_islandCounts;
+
     public static double EvaluateDifficultyOf(OsuDifficultyHitObject current)
     {
         if (current.BaseObject is Spinner) return 0;
@@ -172,7 +175,8 @@ public static class RhythmEvaluator
 
         var island = new Island(deltaDifferenceEpsilon);
         var previousIsland = new Island(deltaDifferenceEpsilon);
-        var islandCounts = new List<(Island Island, int Count)>();
+        var islandCounts = t_islandCounts ??= new List<(Island Island, int Count)>(16);
+        islandCounts.Clear();
 
         double startRatio = 0;
         bool firstDeltaSwitch = false;
@@ -263,18 +267,24 @@ public static class RhythmEvaluator
         return rhythmDifficulty;
     }
 
-    private sealed class Island : IEquatable<Island>
+    private struct Island : IEquatable<Island>
     {
         private readonly double _eps;
-        public int Delta { get; private set; } = int.MaxValue;
+        public int Delta { get; private set; }
         public int DeltaCount { get; private set; }
 
-        public Island(double epsilon) => _eps = epsilon;
+        public Island(double epsilon)
+        {
+            _eps = epsilon;
+            Delta = int.MaxValue;
+            DeltaCount = 0;
+        }
+
         public Island(int delta, double epsilon)
         {
             _eps = epsilon;
             Delta = Math.Max(delta, OsuDifficultyHitObject.MIN_DELTA_TIME);
-            DeltaCount++;
+            DeltaCount = 1;
         }
 
         public void AddDelta(int delta)
@@ -283,10 +293,10 @@ public static class RhythmEvaluator
             DeltaCount++;
         }
 
-        public bool IsSimilarPolarity(Island other) => DeltaCount % 2 == other.DeltaCount % 2;
+        public readonly bool IsSimilarPolarity(Island other) => DeltaCount % 2 == other.DeltaCount % 2;
 
-        public bool Equals(Island? other) =>
-            other != null && Math.Abs(Delta - other.Delta) < _eps && DeltaCount == other.DeltaCount;
+        public readonly bool Equals(Island other) =>
+            Math.Abs(Delta - other.Delta) < _eps && DeltaCount == other.DeltaCount;
     }
 }
 

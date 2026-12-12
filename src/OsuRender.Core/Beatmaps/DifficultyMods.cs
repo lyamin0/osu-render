@@ -45,15 +45,16 @@ public static class DifficultyMods
             hp = MathF.Min(10f, hp * 1.4f);
         }
 
-        double preempt = DifficultyRange(ar, 1800.0, 1200.0, 450.0);
-        double fadeIn = 400.0 * Math.Min(1.0, preempt / 450.0);
+        double preempt = Math.Max(1.0, DifficultyRange(ar, 1800.0, 1200.0, 450.0));
+        double fadeIn = Math.Max(1.0, DifficultyRange(ar, 1200.0, 800.0, 300.0));
 
         // Windows in beatmap time (osu!stable floors the window values)
         double hw300 = Math.Floor(80.0 - 6.0 * od);
         double hw100 = Math.Floor(140.0 - 8.0 * od);
         double hw50 = Math.Floor(200.0 - 10.0 * od);
 
-        float radius = (float)(54.4 - 4.48 * cs);
+        float clampedCs = Math.Clamp(cs, -10f, 12f);
+        float radius = MathF.Max(1f, (float)(54.4 - 4.48 * clampedCs));
         float stackOffset = -radius / 10f;
 
         return new BeatmapDifficulty
@@ -84,25 +85,33 @@ public static class DifficultyMods
     }
 
     /// <summary>
-    /// Applies HR vertical flip (384 - y) and stacking to a parsed beatmap (mutating a copy/or the beatmap instance).
-    /// Call once per loaded beatmap+mods session.
+    /// Applies HR vertical flip (384 - y) and stacking idempotently and reversibly based on original coordinates.
     /// </summary>
     public static BeatmapDifficulty PrepareBeatmapForMods(Beatmap map, Mods mods)
     {
-        if (mods.HasFlag(Mods.HardRock))
+        bool targetHr = mods.HasFlag(Mods.HardRock);
+        bool currentHr = map.HasAppliedMods && map.AppliedMods.HasFlag(Mods.HardRock);
+
+        if (!map.HasAppliedMods || targetHr != currentHr)
         {
             foreach (var obj in map.HitObjects)
             {
-                obj.Y = 384f - obj.Y;
+                obj.OriginalY ??= obj.Y;
+                obj.Y = targetHr ? 384f - obj.OriginalY.Value : obj.OriginalY.Value;
+
                 if (obj is Slider slider)
                 {
-                    for (int i = 0; i < slider.ControlPoints.Count; i++)
+                    if (slider.OriginalControlPoints == null)
                     {
-                        var p = slider.ControlPoints[i];
-                        slider.ControlPoints[i] = new Vector2(p.X, 384f - p.Y);
+                        slider.OriginalControlPoints = new List<Vector2>(slider.ControlPoints);
+                    }
+                    for (int i = 0; i < slider.OriginalControlPoints.Count; i++)
+                    {
+                        var p = slider.OriginalControlPoints[i];
+                        slider.ControlPoints[i] = targetHr ? new Vector2(p.X, 384f - p.Y) : p;
                     }
                     slider.Path.Calculate(slider.CurveType, slider.ControlPoints, slider.PixelLength);
-                    // Recompute tick positions after Y flip
+                    // Recompute tick positions after orientation change
                     for (int i = 0; i < slider.Ticks.Count; i++)
                     {
                         var t = slider.Ticks[i];
@@ -111,6 +120,9 @@ public static class DifficultyMods
                 }
             }
         }
+
+        map.AppliedMods = mods;
+        map.HasAppliedMods = true;
 
         var diff = CalculateDifficulty(map, mods);
         Stacking.ApplyStacking(map, diff.PreemptMs);
