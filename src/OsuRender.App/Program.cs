@@ -40,7 +40,7 @@ public static class Program
         get
         {
             var v = typeof(Program).Assembly.GetName().Version;
-            if (v == null) return "1.3.1";
+            if (v == null) return "1.3.2";
             return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
     }
@@ -70,6 +70,8 @@ public static class Program
         int? cliQuality = null;
         int? cliMotionBlur = null;
         VideoCodecType? cliCodec = null;
+        bool? cliSnaking = null;
+        bool? cliSnakingOut = null;
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--screenshot", StringComparison.OrdinalIgnoreCase))
@@ -99,6 +101,10 @@ public static class Program
                 cliMotionBlur = cmb;
             else if (args[i].Equals("--codec", StringComparison.OrdinalIgnoreCase) && Enum.TryParse<VideoCodecType>(args[i + 1], ignoreCase: true, out var parsedCodec))
                 cliCodec = parsedCodec;
+            else if (args[i].Equals("--snaking", StringComparison.OrdinalIgnoreCase) && bool.TryParse(args[i + 1], out bool snk))
+                cliSnaking = snk;
+            else if (args[i].Equals("--snaking-out", StringComparison.OrdinalIgnoreCase) && bool.TryParse(args[i + 1], out bool snko))
+                cliSnakingOut = snko;
         }
 
         bool isHeadless = smokeTest || renderCli || screenshotPath != null;
@@ -106,6 +112,8 @@ public static class Program
         try
         {
             var settings = AppSettings.Load();
+            if (cliSnaking.HasValue) settings.SnakingSliders = cliSnaking.Value;
+            if (cliSnakingOut.HasValue) settings.SnakingOutSliders = cliSnakingOut.Value;
             L10n.SetLanguage(settings.UiLanguage);
 
             if (renderCli)
@@ -257,7 +265,8 @@ public static class Program
 
             window.Closing += () =>
             {
-                settings.Save();
+                if (!isHeadless)
+                    settings.Save();
                 app?.Dispose();
                 imgui?.Dispose();
                 input?.Dispose();

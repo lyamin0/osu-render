@@ -556,12 +556,30 @@ public sealed class PlayfieldScene : IDisposable
         if (_settings.SnakingSliders && timeMs < slider.Time)
         {
             double snakeStartT = slider.Time - preempt;
-            double snakeEndT = slider.Time - preempt * 0.45;
-            snakeProgress = Math.Clamp((timeMs - snakeStartT) / Math.Max(1.0, snakeEndT - snakeStartT), 0.01, 1.0);
+            double snakeEndT = slider.Time - preempt * 0.25;
+            snakeProgress = Math.Clamp((timeMs - snakeStartT) / Math.Max(1.0, snakeEndT - snakeStartT), 0.0, 1.0);
         }
-        else if (_settings.SnakingOutSliders && slider.Repeats == 1 && timeMs > slider.Time && timeMs < slider.EndTime)
+        else if (_settings.SnakingOutSliders)
         {
-            snakeStart = Math.Clamp((timeMs - slider.Time) / Math.Max(1.0, slider.EndTime - slider.Time), 0.0, 0.99);
+            double finalSpanStart = slider.EndTime - slider.SpanDuration;
+            if (timeMs >= slider.EndTime)
+            {
+                bodyAlpha = 0f;
+            }
+            else if (timeMs > finalSpanStart)
+            {
+                double u = Math.Clamp((timeMs - finalSpanStart) / Math.Max(1.0, slider.SpanDuration), 0.0, 1.0);
+                if ((slider.Repeats & 1) == 1)
+                {
+                    snakeStart = u;
+                    snakeProgress = 1.0;
+                }
+                else
+                {
+                    snakeStart = 0.0;
+                    snakeProgress = 1.0 - u;
+                }
+            }
         }
 
         if (bodyAlpha > 0.005f)
@@ -577,7 +595,8 @@ public sealed class PlayfieldScene : IDisposable
         Vector2 stackOff = new(slider.StackHeight * _diff!.StackOffset);
 
         // Slider end circle sprites (if provided by skin)
-        if (snakeProgress >= 0.98 && snakeStart < 0.95 && timeMs <= slider.EndTime + 240.0)
+        double endCapCutoff = _settings.SnakingOutSliders ? slider.EndTime : slider.EndTime + 240.0;
+        if (bodyAlpha > 0.005f && snakeProgress >= 0.98 && snakeStart < 0.95 && timeMs <= endCapCutoff)
         {
             var endCircle = _skin!.Get("sliderendcircle");
             var endOverlay = _skin.Get("sliderendcircleoverlay");

@@ -127,6 +127,19 @@ public class Stage4SyntheticTests
         aspire.Calculate(CurveType.Bezier, new List<Vector2> { new(0, 0), new(256, 384), new(512, 0) }, 1e7);
         Assert.InRange(aspire.Points.Count, 2, 10000);
         Assert.True(double.IsFinite(aspire.TotalLength));
+
+        // Snaking-out (odd repeats: u..1.0) and even repeats (0.0..1-u) slices match endpoints accurately
+        var snakeOutRange = new List<Vector2>();
+        foreach (double u in new[] { 0.0, 0.25, 0.65, 0.99 })
+        {
+            linear.GetPathRange(u, 1.0, snakeOutRange);
+            Assert.Equal(linear.PositionAt(u), snakeOutRange[0], new Vector2ApproxComparer(1.5f));
+            Assert.Equal(linear.PositionAt(1.0), snakeOutRange[^1], new Vector2ApproxComparer(1.5f));
+
+            linear.GetPathRange(0.0, 1.0 - u, snakeOutRange);
+            Assert.Equal(linear.PositionAt(0.0), snakeOutRange[0], new Vector2ApproxComparer(1.5f));
+            Assert.Equal(linear.PositionAt(1.0 - u), snakeOutRange[^1], new Vector2ApproxComparer(1.5f));
+        }
     }
 
     [Fact]

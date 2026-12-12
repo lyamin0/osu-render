@@ -42,8 +42,8 @@ public sealed class SliderRenderer : IDisposable
         }
     }
 
-    private const int ConeSegments = 36;
-    private const float SkirtFactor = 1.06f;
+    private const int ConeSegments = 64;
+    private const float SkirtFactor = 1.12f;
 
     private readonly GL _gl;
     private readonly GlShader _coneShader;
@@ -106,25 +106,36 @@ public sealed class SliderRenderer : IDisposable
         void main() {
             float r = texture(uSliderTex, vUv).r;
             if (r <= 0.0001) discard;
-            float dist = uSkirtFactor - r; // 0 = center, 1 = outer edge, 1..uSkirtFactor = AA skirt
+            float dist = uSkirtFactor - r; // 0 = center, 1 = outer border edge, 1..uSkirtFactor = outer shadow
 
-            // Screen-space derivative anti-aliasing using outer AA skirt and 16-bit FBO precision
-            float aa = clamp(fwidth(dist) * 1.0, 0.002, 0.03);
-            const float borderStart = 0.885;
+            float aa = clamp(fwidth(dist) * 1.25, 0.003, 0.035);
+            const float borderStart = 0.905;
 
-            float edgeAlpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, dist);
-            if (edgeAlpha <= 0.001) discard;
-            float borderMix = smoothstep(borderStart - aa, borderStart + aa, dist);
+            // Soft outer drop shadow (authentic osu! slider depth)
+            float shadowT = clamp((dist - 1.0) / 0.10, 0.0, 1.0);
+            float shadowAlpha = 0.30 * (1.0 - shadowT) * (1.0 - shadowT);
+            vec4 outerShadow = vec4(0.0, 0.0, 0.0, shadowAlpha);
 
-            // Authentic osu!stable SliderStyle 2 gradient (darker outer track, subtle lighter center)
+            // Inner track gradient (SliderStyle 2: subtle darker center, lighter outer edge near border)
             float innerT = clamp(dist / borderStart, 0.0, 1.0);
-            vec3 innerCol = mix(uTrackColor.rgb * 0.78, uTrackColor.rgb * 0.42, innerT * innerT);
+            vec3 centerCol = uTrackColor.rgb * 0.62;
+            vec3 outerBodyCol = mix(uTrackColor.rgb, vec3(1.0), 0.08);
+            vec3 innerCol = mix(centerCol, outerBodyCol, innerT);
             vec4 body = vec4(innerCol, uBodyOpacity);
-            vec4 border = vec4(uBorderColor.rgb, 0.98);
 
-            vec4 col = mix(body, border, borderMix);
-            float outA = col.a * edgeAlpha * uAlpha;
-            FragColor = vec4(col.rgb * outA, outA);
+            // Sleek border with subtle bevel
+            float borderT = clamp((dist - borderStart) / (1.0 - borderStart), 0.0, 1.0);
+            vec3 borderRgb = mix(uBorderColor.rgb * 0.84, uBorderColor.rgb, smoothstep(0.0, 0.75, borderT));
+            vec4 border = vec4(borderRgb, 0.96);
+
+            float borderMix = smoothstep(borderStart - aa, borderStart + aa, dist);
+            vec4 sliderCol = mix(body, border, borderMix);
+            float edgeMask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, dist);
+
+            float outA = (sliderCol.a * edgeMask + outerShadow.a * (1.0 - edgeMask)) * uAlpha;
+            if (outA <= 0.001) discard;
+            vec3 outPremul = (sliderCol.rgb * sliderCol.a * edgeMask + outerShadow.rgb * outerShadow.a * (1.0 - edgeMask)) * uAlpha;
+            FragColor = vec4(outPremul, outA);
         }
         """;
 
@@ -207,11 +218,20 @@ public sealed class SliderRenderer : IDisposable
         Vector2 pfMin;
         Vector2 pfMax;
 
-        double sStart = Math.Clamp(snakeStart, 0.0, 0.99);
-        double sEnd = Math.Clamp(snakeProgress, sStart + 0.005, 1.0);
-        if (sStart > 0.001 || sEnd < 0.999)
+        double sStart = Math.Clamp(snakeStart, 0.0, 1.0);
+        double sEnd = Math.Clamp(snakeProgress, 0.0, 1.0);
+        if (sEnd < sStart) (sStart, sEnd) = (sEnd, sStart);
+        if (sStart > 0.0005 || sEnd < 0.9995)
         {
-            slider.Path.GetPathRange(sStart, sEnd, _scratchPoints);
+            if (sEnd - sStart <= 0.001)
+            {
+                _scratchPoints.Clear();
+                _scratchPoints.Add(slider.Path.PositionAt((sStart + sEnd) * 0.5));
+            }
+            else
+            {
+                slider.Path.GetPathRange(sStart, sEnd, _scratchPoints);
+            }
             BuildMeshVertices(_scratchPoints, offset, radius, _scratchVerts, out pfMin, out pfMax);
             if (_scratchVerts.Count == 0) return;
 
@@ -348,8 +368,8 @@ public sealed class SliderRenderer : IDisposable
             return;
         }
 
-        // Exact osu!stable visual slider radius matching 128px hitcircle overlay outer border
-        float r = radius * 0.97f;
+        // Exact osu!stable/lazer visual slider radius matching the 118/128 hitcircle inner ring
+        float r = radius * (59f / 64f);
         float outerR = r * SkirtFactor;
 
         Vector2 minP = new(float.MaxValue, float.MaxValue);
@@ -412,7 +432,7 @@ public sealed class SliderRenderer : IDisposable
             if (lenPrev > 1e-4f && lenNext > 1e-4f)
             {
                 float dot = Vector2.Dot(dPrev / lenPrev, dNext / lenNext);
-                if (dot > 0.9995f)
+                if (dot > 0.9999f)
                     continue;
             }
             EmitCone(points[i] + offset, outerR, outVerts);
