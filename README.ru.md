@@ -22,6 +22,21 @@ Windows x64 · приложение и FFmpeg уже в установщике �
 
 ---
 
+## Скриншоты
+
+<p align="center">
+  <img src="docs/assets/launcher.png" alt="Главное окно OsuRender" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/render-1.png" alt="Кадр из рендера 1" width="100%" /></td>
+    <td width="50%"><img src="docs/assets/render-2.png" alt="Кадр из рендера 2" width="100%" /></td>
+  </tr>
+</table>
+
+---
+
 ## Возможности
 
 - **Экспорт реплеев в видео:** рендер osu!standard `.osr` вместе с картой `.osu` в MP4 — до 4K, до 240 FPS и в вертикальном формате 9:16.

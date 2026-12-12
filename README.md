@@ -22,6 +22,21 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/assets/launcher.png" alt="OsuRender launcher" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/render-1.png" alt="Rendered gameplay frame 1" width="100%" /></td>
+    <td width="50%"><img src="docs/assets/render-2.png" alt="Rendered gameplay frame 2" width="100%" /></td>
+  </tr>
+</table>
+
+---
+
 ## Highlights
 
 - **Replay video export:** render osu!standard `.osr` replays with their `.osu` beatmaps to MP4 at resolutions up to 4K, common frame rates up to 240 FPS, and vertical 9:16 formats.
