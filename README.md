@@ -25,6 +25,10 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
 ## Screenshots
 
 <p align="center">
+  <img src="docs/assets/gameplay.webp" alt="OsuRender gameplay preview" width="100%" />
+</p>
+
+<p align="center">
   <img src="docs/assets/launcher.png" alt="OsuRender launcher" width="100%" />
 </p>
 
