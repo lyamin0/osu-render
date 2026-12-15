@@ -35,12 +35,17 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
   </tr>
 </table>
 
+<p align="center">
+  <img src="docs/assets/render-shorts.png" alt="Vertical 9:16 Shorts render" width="320" />
+</p>
+
 ---
 
 ## Highlights
 
-- **Replay video export:** render osu!standard `.osr` replays with their `.osu` beatmaps to MP4 at resolutions up to 4K, common frame rates up to 240 FPS, and vertical 9:16 formats.
+- **Replay video export:** render osu!standard `.osr` replays with their `.osu` beatmaps to MP4 at resolutions up to 4K, common frame rates up to 240 FPS, and a dedicated vertical 9:16 TikTok/Shorts layout with safe zones, full-width playfield band, cover card, and centered key/hit-error overlay.
 - **GPU encoding:** NVIDIA NVENC, AMD AMF, and Intel QSV, with automatic fallback to `libx264`. Optional 2x/4x/8x motion blur.
+- **Best Moment auto-trim & smooth live PP:** find the highest-intensity 30-second highlight clip in one click and render a smoothly animated live PP counter, UR meter, strain graph, and end-of-play results screen.
 - **Separate real-time preview:** the preview opens in its own window while the launcher stays open. Preview audio is synchronized; pause, seek with the arrow keys, or drag the timeline. Close the preview with Esc or its window close button.
 - **Two cursor trail styles:** osu!-authentic, time-spaced fading stamps, or a longer, smoother continuous ribbon.
 - **Skins and gameplay visuals:** osu! skin assets, HD textures, combo colors, slider animation, hitsounds, mods, and configurable HUD elements.
