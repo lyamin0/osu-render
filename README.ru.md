@@ -25,7 +25,7 @@ Windows x64 · приложение и FFmpeg уже в установщике �
 ## Скриншоты
 
 <p align="center">
-  <img src="docs/assets/gameplay.webp" alt="Предпросмотр геймплея OsuRender" width="100%" />
+  <img src="docs/assets/gameplay-eden.webp" alt="Предпросмотр геймплея OsuRender" width="100%" />
 </p>
 
 <p align="center">
