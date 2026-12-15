@@ -206,6 +206,13 @@ public static class L10n
     public static string LabelTrim => Pick("Trim (sec)", "Обрезка (сек)");
     public static string LabelTrimFrom => Pick("Start", "От");
     public static string LabelTrimTo => Pick("End (0 = full)", "До (0 = конец)");
+    public static string BtnBestMoment => Pick("Best moment", "Лучший момент");
+    public static string StatusBestMomentFound(string start, string end) => Pick(
+        $"Best moment selected: {start} - {end}",
+        $"Выбран лучший момент: {start} - {end}");
+    public static string StatusBestMomentFull => Pick(
+        "Replay is already under 58s — full replay selected.",
+        "Реплей уже короче 58 с — выбран целиком.");
     public static string LabelRecentExports => Pick("Recent renders", "Недавние рендеры");
     public static string BtnOpenShort => Pick("Open", "Открыть");
     public static string BtnFolderShort => Pick("Folder", "Папка");
@@ -281,4 +288,7 @@ public static class L10n
         string.Create(CultureInfo.InvariantCulture, $"Готово за {sec:0} с! ({fps:0} fps)"));
     public static string BtnOpenVideo => Pick("Open video", "Открыть видео");
     public static string BtnOpenFolder => Pick("Open folder", "Открыть папку");
+    public static string ErrOutputFileLocked => Pick(
+        "Cannot overwrite video: please close the open replay file and try again.",
+        "Не удалось перезаписать видео: закройте открытый файл реплея и повторите попытку.");
 }

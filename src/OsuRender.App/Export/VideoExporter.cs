@@ -239,6 +239,9 @@ public sealed class VideoExporter : IDisposable
 
         try
         {
+            if (IsOutputFileLocked(outputPath))
+                throw new IOException(Ui.L10n.ErrOutputFileLocked);
+
             if (preWrittenWavPath == null)
                 audio.WriteWav(_tempWavPath);
 
@@ -446,7 +449,7 @@ public sealed class VideoExporter : IDisposable
         try
         {
             if (_writerError != null)
-                throw new IOException(_writerError.Message, _writerError);
+                throw new IOException(ResolveFriendlyErrorMessage(FfmpegLog, _writerError.Message, OutputPath), _writerError);
 
             if (!_finalizing)
             {
@@ -476,8 +479,8 @@ public sealed class VideoExporter : IDisposable
         }
         catch (Exception ex)
         {
-            ErrorMessage = ex.Message;
             Cancel();
+            ErrorMessage = ResolveFriendlyErrorMessage(FfmpegLog, ex.Message, OutputPath);
         }
     }
 
@@ -599,7 +602,16 @@ public sealed class VideoExporter : IDisposable
             _writerTask?.GetAwaiter().GetResult();
             if (_writerError != null)
             {
-                ErrorMessage = _writerError.Message;
+                if (_stderrTask != null)
+                {
+                    try
+                    {
+                        if (Task.WhenAny(_stderrTask, Task.Delay(500)).GetAwaiter().GetResult() == _stderrTask)
+                            FfmpegLog = _stderrTask.GetAwaiter().GetResult();
+                    }
+                    catch { }
+                }
+                ErrorMessage = ResolveFriendlyErrorMessage(FfmpegLog, _writerError.Message, OutputPath);
                 _isCancelled = true;
                 return;
             }
@@ -613,19 +625,59 @@ public sealed class VideoExporter : IDisposable
                 FfmpegLog = _stderrTask.GetAwaiter().GetResult();
 
             if (_ffmpeg.ExitCode != 0 && string.IsNullOrEmpty(ErrorMessage))
-                ErrorMessage = $"FFmpeg exited with code {_ffmpeg.ExitCode}";
+                ErrorMessage = ResolveFriendlyErrorMessage(FfmpegLog, $"FFmpeg exited with code {_ffmpeg.ExitCode}", OutputPath);
             _isCompleted = true;
         }
         catch (Exception ex)
         {
             if (!_isCancelled)
-                ErrorMessage = ex.Message;
+                ErrorMessage = ResolveFriendlyErrorMessage(FfmpegLog, ex.Message, OutputPath);
             _isCompleted = true;
         }
         finally
         {
             _stopwatch.Stop();
         }
+    }
+
+    public static bool IsOutputFileLocked(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return false;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string ResolveFriendlyErrorMessage(string? ffmpegLog, string? rawMessage, string outputPath)
+    {
+        if (IsOutputFileLocked(outputPath))
+            return Ui.L10n.ErrOutputFileLocked;
+
+        string combined = $"{ffmpegLog}\n{rawMessage}";
+        if (combined.Contains("Permission denied", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Resource temporarily unavailable", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Error opening output", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Could not open", StringComparison.OrdinalIgnoreCase))
+        {
+            return Ui.L10n.ErrOutputFileLocked;
+        }
+
+        return string.IsNullOrWhiteSpace(rawMessage) ? Ui.L10n.ErrOutputFileLocked : rawMessage;
     }
 
     public void Cancel()

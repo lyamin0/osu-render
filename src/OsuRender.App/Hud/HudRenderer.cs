@@ -28,6 +28,7 @@ public sealed class HudRenderer
     private double _lastTimeMs = double.NaN;
     private double _displayedScore;
     private double _displayedHp = 1.0;
+    private double _displayedPp;
     private int _lastCombo;
     private double _comboBounceStartMs = double.NegativeInfinity;
 
@@ -37,6 +38,7 @@ public sealed class HudRenderer
         _lastTimeMs = double.NaN;
         _displayedScore = 0.0;
         _displayedHp = 1.0;
+        _displayedPp = 0.0;
         _lastCombo = 0;
         _comboBounceStartMs = double.NegativeInfinity;
 
@@ -117,7 +119,8 @@ public sealed class HudRenderer
         double startTimeMs,
         double endTimeMs,
         int width,
-        int height)
+        int height,
+        GlTexture? bgTexture = null)
     {
         if (!settings.ShowHud) return;
 
@@ -125,10 +128,12 @@ public sealed class HudRenderer
         float uiScale = isPortrait ? width / 920f : height / 1080f;
         float osuScale = isPortrait ? width / 768f : height / 768f;
         float pfScale = isPortrait
-            ? MathF.Min((height * 0.72f) / 384f, (width * 0.80f) / 512f)
+            ? MathF.Min((height * 0.72f) / 384f, (width * 0.88f) / 512f)
             : MathF.Min((height * 0.80f) / 384f, (width * 0.92f) / 512f);
         float pfH = 384f * pfScale;
-        float pfTop = (height - pfH) * 0.5f + height * 0.015f;
+        float pfTop = isPortrait
+            ? height * 0.275f
+            : (height - pfH) * 0.5f + height * 0.015f;
         float pfBottom = pfTop + pfH;
 
         TimelineSample state = GetStateAtTime(sim, beatmapTimeMs);
@@ -140,6 +145,7 @@ public sealed class HudRenderer
         {
             _displayedScore = state.Score;
             _displayedHp = state.Hp;
+            _displayedPp = state.LivePp;
             _lastCombo = state.Combo;
             _comboBounceStartMs = double.NegativeInfinity;
         }
@@ -149,6 +155,9 @@ public sealed class HudRenderer
             double smooth = 1.0 - Math.Exp(-18.0 * dtRealSec);
             _displayedScore += (state.Score - _displayedScore) * smooth;
             _displayedHp += (state.Hp - _displayedHp) * smooth;
+            double ppSmooth = 1.0 - Math.Exp(-10.0 * dtRealSec);
+            _displayedPp += (state.LivePp - _displayedPp) * ppSmooth;
+            if (Math.Abs(state.LivePp - _displayedPp) < 0.05) _displayedPp = state.LivePp;
             if (state.Combo > _lastCombo)
                 _comboBounceStartMs = beatmapTimeMs;
             _lastCombo = state.Combo;
@@ -165,7 +174,16 @@ public sealed class HudRenderer
 
         if (hudAlpha > 0.01f)
         {
-            Vector4 hudWhite = new(1, 1, 1, hudAlpha);
+            if (isPortrait)
+            {
+                DrawPortraitHud(
+                    batch, skin, text, map, replay, diff, sim, settings,
+                    state, beatmapTimeMs, clockRate, startTimeMs, endTimeMs,
+                    width, height, pfTop, pfBottom, uiScale, osuScale, hudAlpha, bgTexture);
+            }
+            else
+            {
+                Vector4 hudWhite = new(1, 1, 1, hudAlpha);
 
             // 1. Top-right: Score, Accuracy, Mods
             if (settings.ShowScore)
@@ -334,7 +352,7 @@ public sealed class HudRenderer
 
             if (settings.ShowLivePp)
             {
-                string ppStr = string.Create(CultureInfo.InvariantCulture, $"{state.LivePp:0} pp");
+                string ppStr = string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0.0, _displayedPp):0} pp");
                 float ppFont = (isPortrait ? 38f : 30f) * uiScale;
                 float ppBoxW = MathF.Max(clusterMinW, (ppStr.Length * (isPortrait ? 22f : 18.5f) + 34f) * uiScale);
                 float ppBoxH = (isPortrait ? 54f : 44f) * uiScale;
@@ -366,6 +384,7 @@ public sealed class HudRenderer
                 float timeFont = isPortrait ? 18f * uiScale : 14f * uiScale;
                 float timeY = height - (isPortrait ? 22f * uiScale : 17f * uiScale);
                 text.DrawNumericString(batch, timeText, new Vector2(width * 0.5f, timeY), timeFont, new Vector4(0.85f, 0.9f, 0.95f, 0.85f * hudAlpha), centerX: true);
+            }
             }
         }
 
@@ -431,10 +450,12 @@ public sealed class HudRenderer
         float pfBottom,
         bool isPortrait,
         float uiScale,
-        float hudAlpha)
+        float hudAlpha,
+        float? overrideCy = null,
+        string? urSuffix = null)
     {
         float cx = width * 0.5f;
-        float cy = isPortrait ? pfBottom + 180f * uiScale : height - 56f * uiScale;
+        float cy = overrideCy ?? (isPortrait ? pfBottom + 180f * uiScale : height - 56f * uiScale);
         float halfW = (isPortrait ? 230f : 160f) * uiScale;
         float barH = (isPortrait ? 8f : 6f) * uiScale;
 
@@ -493,7 +514,11 @@ public sealed class HudRenderer
             string urText = Math.Abs(clockRate - 1.0) > 0.01
                 ? string.Create(CultureInfo.InvariantCulture, $"UR {sim.UnstableRate:0} (cv {sim.ConvertedUnstableRate:0})")
                 : string.Create(CultureInfo.InvariantCulture, $"UR {sim.UnstableRate:0}");
-            text.DrawNumericString(batch, urText, new Vector2(cx, cy + (isPortrait ? 20f : 16f) * uiScale), (isPortrait ? 15f : 11f) * uiScale, new Vector4(0.85f, 0.9f, 0.96f, 0.78f * hudAlpha), centerX: true);
+            if (!string.IsNullOrEmpty(urSuffix))
+                urText = $"{urText}  ·  {urSuffix}";
+            float urOffset = overrideCy.HasValue ? 24f * (width / 1080f) : (isPortrait ? 20f : 16f) * uiScale;
+            float urFont = overrideCy.HasValue ? 18f * (width / 1080f) : (isPortrait ? 15f : 11f) * uiScale;
+            text.DrawNumericString(batch, urText, new Vector2(cx, cy + urOffset), urFont, new Vector4(0.85f, 0.9f, 0.96f, 0.78f * hudAlpha), centerX: true);
         }
     }
 
@@ -558,7 +583,9 @@ public sealed class HudRenderer
         bool isPortrait,
         float uiScale,
         float osuScale,
-        float hudAlpha)
+        float hudAlpha,
+        float? overridePortraitCy = null,
+        float? overridePortraitBoxSize = null)
     {
         KeySnapshot snap = GetKeySnapshotAt(timeMs);
 
@@ -574,12 +601,17 @@ public sealed class HudRenderer
         {
             if (isPortrait)
             {
-                float koScale = osuScale * 0.92f;
-                float slotStep = 56f * koScale;
+                float s = width / 1080f;
+                float koScale = overridePortraitBoxSize.HasValue
+                    ? overridePortraitBoxSize.Value / MathF.Max(1f, MathF.Max(keyTex!.LogicalWidth, keyTex.LogicalHeight))
+                    : osuScale * 0.92f;
+                float slotStep = overridePortraitBoxSize.HasValue
+                    ? overridePortraitBoxSize.Value + 12f * s
+                    : 56f * koScale;
                 float keyW = keyTex!.LogicalWidth * koScale;
                 float keyH = keyTex.LogicalHeight * koScale;
                 float startX = width * 0.5f - slotStep * 1.5f;
-                float cy = pfBottom + 96f * uiScale;
+                float cy = overridePortraitCy ?? (pfBottom + 96f * uiScale);
                 Vector4 textCol = skin.Data.Config.InputOverlayText?.ToVector4(hudAlpha) ?? white;
 
                 DrawSkinKeySlot(batch, text, keyTex, startX + 0 * slotStep, cy, keyW, keyH, "K1", snap.K1, snap.K1Down, kCol, textCol, white, uiScale);
@@ -613,11 +645,14 @@ public sealed class HudRenderer
 
         if (isPortrait)
         {
-            float pBoxSize = 52f * uiScale;
-            float pGap = 10f * uiScale;
+            float s = width / 1080f;
+            float pBoxSize = overridePortraitBoxSize ?? (52f * uiScale);
+            float pGap = overridePortraitBoxSize.HasValue ? 12f * s : 10f * uiScale;
             float totalW = 4 * pBoxSize + 3 * pGap;
             float startX = (width - totalW) * 0.5f;
-            float py = pfBottom + 70f * uiScale;
+            float py = overridePortraitCy.HasValue
+                ? overridePortraitCy.Value - pBoxSize * 0.5f
+                : pfBottom + 70f * uiScale;
             DrawFallbackKeySlot(batch, text, startX + (pBoxSize + pGap) * 0, py, pBoxSize, "K1", snap.K1, snap.K1Down, kCol, uiScale, hudAlpha);
             DrawFallbackKeySlot(batch, text, startX + (pBoxSize + pGap) * 1, py, pBoxSize, "K2", snap.K2, snap.K2Down, kCol, uiScale, hudAlpha);
             DrawFallbackKeySlot(batch, text, startX + (pBoxSize + pGap) * 2, py, pBoxSize, "M1", snap.M1, snap.M1Down, mCol, uiScale, hudAlpha);
@@ -780,6 +815,229 @@ public sealed class HudRenderer
             else hi = mid - 1;
         }
         return list[lo];
+    }
+
+    private void DrawPortraitHud(
+        SpriteBatch batch,
+        SkinResources skin,
+        GlTextRenderer text,
+        Beatmap map,
+        Replay replay,
+        BeatmapDifficulty diff,
+        SimulationResult sim,
+        AppSettings settings,
+        TimelineSample state,
+        double beatmapTimeMs,
+        double clockRate,
+        double startTimeMs,
+        double endTimeMs,
+        int width,
+        int height,
+        float pfTop,
+        float pfBottom,
+        float uiScale,
+        float osuScale,
+        float hudAlpha,
+        GlTexture? bgTexture)
+    {
+        float s = width / 1080f;
+        float padY = MathF.Round(40f * s);
+        float bandBottom = pfBottom + padY;
+
+        double span = Math.Max(1.0, endTimeMs - startTimeMs);
+        float songProgress = (float)Math.Clamp((beatmapTimeMs - startTimeMs) / span, 0.0, 1.0);
+        double elapsedSec = Math.Max(0.0, (beatmapTimeMs - startTimeMs) / 1000.0) / Math.Max(0.01, clockRate);
+        double totalSec = Math.Max(0.0, span / 1000.0) / Math.Max(0.01, clockRate);
+
+        // 1. Top Card (positioned below TikTok/Shorts top UI safe margin y=208*s, above playfield band)
+        float cardX = 40f * s;
+        float cardW = width - 80f * s;
+        float cardY = MathF.Min(208f * s, MathF.Max(24f * s, pfTop - padY - 276f * s));
+        float cardH = 248f * s;
+
+        batch.DrawRect(new Vector2(cardX, cardY), new Vector2(cardW, cardH),
+            new Vector4(0.055f, 0.075f, 0.125f, 0.86f * hudAlpha));
+        Vector4 cardBorder = new(0.62f, 0.76f, 1f, 0.16f * hudAlpha);
+        batch.DrawRect(new Vector2(cardX, cardY), new Vector2(cardW, 1.5f), cardBorder);
+        batch.DrawRect(new Vector2(cardX, cardY + cardH - 1.5f), new Vector2(cardW, 1.5f), cardBorder);
+        batch.DrawRect(new Vector2(cardX, cardY), new Vector2(1.5f, cardH), cardBorder);
+        batch.DrawRect(new Vector2(cardX + cardW - 1.5f, cardY), new Vector2(1.5f, cardH), cardBorder);
+
+        if (settings.ShowHpBar)
+        {
+            double shownHp = Math.Clamp(_displayedHp, 0.0, 1.0);
+            float hpH = 6f * s;
+            batch.DrawRect(new Vector2(cardX, cardY), new Vector2(cardW, hpH),
+                new Vector4(0.10f, 0.12f, 0.18f, 0.90f * hudAlpha));
+            Vector4 hpCol = shownHp > 0.5
+                ? new Vector4(0.28f, 0.88f, 0.62f, 0.96f * hudAlpha)
+                : shownHp > 0.25
+                    ? new Vector4(0.96f, 0.74f, 0.26f, 0.96f * hudAlpha)
+                    : new Vector4(0.98f, 0.32f, 0.36f, 0.96f * hudAlpha);
+            batch.DrawRect(new Vector2(cardX, cardY), new Vector2(cardW * (float)shownHp, hpH), hpCol);
+        }
+
+        float covSz = 84f * s;
+        float covX = cardX + 20f * s;
+        float covY = cardY + 22f * s;
+        if (bgTexture != null && bgTexture.Width > 0 && bgTexture.Height > 0)
+        {
+            float texAspect = (float)bgTexture.Width / bgTexture.Height;
+            float uvX0 = 0f, uvY0 = 0f, uvX1 = 1f, uvY1 = 1f;
+            if (texAspect > 1f)
+            {
+                float uvW = 1f / texAspect;
+                uvX0 = (1f - uvW) * 0.5f;
+                uvX1 = 1f - uvX0;
+            }
+            else if (texAspect < 1f)
+            {
+                float uvH = texAspect;
+                uvY0 = (1f - uvH) * 0.5f;
+                uvY1 = 1f - uvY0;
+            }
+            batch.DrawSubRect(bgTexture, new Vector2(covX, covY), new Vector2(covSz, covSz),
+                new Vector2(uvX0, uvY0), new Vector2(uvX1, uvY1), new Vector4(1f, 1f, 1f, hudAlpha));
+        }
+        else
+        {
+            batch.DrawRect(new Vector2(covX, covY), new Vector2(covSz, covSz),
+                new Vector4(0.11f, 0.15f, 0.24f, 0.92f * hudAlpha));
+        }
+        Vector4 covBorder = new(0.72f, 0.84f, 1f, 0.22f * hudAlpha);
+        batch.DrawRect(new Vector2(covX, covY), new Vector2(covSz, 1.5f), covBorder);
+        batch.DrawRect(new Vector2(covX, covY + covSz - 1.5f), new Vector2(covSz, 1.5f), covBorder);
+        batch.DrawRect(new Vector2(covX, covY), new Vector2(1.5f, covSz), covBorder);
+        batch.DrawRect(new Vector2(covX + covSz - 1.5f, covY), new Vector2(1.5f, covSz), covBorder);
+
+        float metaX = covX + covSz + 18f * s;
+        string fullTitle = map.DisplayTitle;
+        if (fullTitle.Length > 58)
+            fullTitle = fullTitle[..55] + "...";
+        text.DrawText(batch, fullTitle, new Vector2(metaX, covY + 26f * s), 27f * s,
+            new Vector4(0.96f, 0.97f, 1f, hudAlpha), bold: true);
+
+        var modIcons = replay.Mods.ToModIcons();
+        string modsStr = modIcons.Count > 0 ? string.Join("", modIcons) : "NM";
+        string subMeta = settings.ShowPlayerName
+            ? string.Create(CultureInfo.InvariantCulture, $"{replay.PlayerName}  ·  ★ {sim.StarRating:0.00}  ·  {modsStr}")
+            : string.Create(CultureInfo.InvariantCulture, $"★ {sim.StarRating:0.00}  ·  {modsStr}");
+        text.DrawText(batch, subMeta, new Vector2(metaX, covY + 60f * s), 21f * s,
+            new Vector4(0.74f, 0.81f, 0.90f, 0.92f * hudAlpha));
+
+        float tilePad = 20f * s;
+        float tileGap = 14f * s;
+        float tileW = (cardW - tilePad * 2f - tileGap * 2f) / 3f;
+        float tileH = 104f * s;
+        float tileY = cardY + 124f * s;
+        Vector4 tileBg = new(0.085f, 0.115f, 0.175f, 0.92f * hudAlpha);
+        Vector4 tileBorder = new(1f, 1f, 1f, 0.08f * hudAlpha);
+        Vector4 labelCol = new(0.58f, 0.65f, 0.78f, 0.92f * hudAlpha);
+
+        for (int i = 0; i < 3; i++)
+        {
+            float tx = cardX + tilePad + i * (tileW + tileGap);
+            batch.DrawRect(new Vector2(tx, tileY), new Vector2(tileW, tileH), tileBg);
+            batch.DrawRect(new Vector2(tx, tileY), new Vector2(tileW, 1.5f), tileBorder);
+            batch.DrawRect(new Vector2(tx, tileY + tileH - 1.5f), new Vector2(tileW, 1.5f), tileBorder);
+            batch.DrawRect(new Vector2(tx, tileY), new Vector2(1.5f, tileH), tileBorder);
+            batch.DrawRect(new Vector2(tx + tileW - 1.5f, tileY), new Vector2(1.5f, tileH), tileBorder);
+        }
+
+        float t1X = cardX + tilePad;
+        float t2X = t1X + tileW + tileGap;
+        float t3X = t2X + tileW + tileGap;
+
+        if (settings.ShowLivePp)
+        {
+            text.DrawText(batch, "PP", new Vector2(t1X + 20f * s, tileY + 24f * s), 18f * s, labelCol, bold: true);
+            string ppStr = string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0.0, _displayedPp):0} pp");
+            text.DrawNumericString(batch, ppStr, new Vector2(t1X + 20f * s, tileY + 66f * s), 40f * s,
+                new Vector4(0.35f, 0.84f, 1f, hudAlpha), bold: true);
+        }
+
+        if (settings.ShowAccuracy)
+        {
+            text.DrawText(batch, "ACC", new Vector2(t2X + 20f * s, tileY + 24f * s), 18f * s, labelCol, bold: true);
+            string accStr = string.Create(CultureInfo.InvariantCulture, $"{state.Accuracy:0.00}%");
+            text.DrawNumericString(batch, accStr, new Vector2(t2X + 20f * s, tileY + 66f * s), 40f * s,
+                new Vector4(0.35f, 0.92f, 0.56f, hudAlpha), bold: true);
+        }
+
+        if (settings.ShowCombo)
+        {
+            text.DrawText(batch, "COMBO", new Vector2(t3X + 20f * s, tileY + 24f * s), 18f * s, labelCol, bold: true);
+            string comboStr = string.Create(CultureInfo.InvariantCulture, $"{state.Combo}x");
+            text.DrawNumericString(batch, comboStr, new Vector2(t3X + 20f * s, tileY + 66f * s), 40f * s,
+                new Vector4(1f, 0.44f, 0.70f, hudAlpha), bold: true);
+        }
+
+        if (settings.ShowProgressBar)
+        {
+            float barH = 6f * s;
+            float barY = bandBottom - barH;
+            batch.DrawRect(new Vector2(0f, barY), new Vector2(width, barH),
+                new Vector4(0.10f, 0.13f, 0.20f, 0.95f * hudAlpha));
+            batch.DrawRect(new Vector2(0f, barY), new Vector2(width * songProgress, barH),
+                new Vector4(0.36f, 0.80f, 1f, 0.98f * hudAlpha));
+        }
+
+        float nextY = bandBottom + 20f * s;
+
+        if (settings.ShowKeyOverlay)
+        {
+            float keyCy = nextY + 34f * s;
+            DrawKeyOverlay(batch, skin, text, beatmapTimeMs, width, height, pfBottom,
+                true, uiScale, osuScale, hudAlpha,
+                overridePortraitCy: keyCy, overridePortraitBoxSize: 68f * s);
+            nextY += 84f * s;
+        }
+
+        if (settings.ShowHitCounters)
+        {
+            float pillW = 148f * s;
+            float pillH = 40f * s;
+            float pillGap = 14f * s;
+            float totalW = pillW * 3f + pillGap * 2f;
+            float startX = (width - totalW) * 0.5f;
+
+            DrawLabeledCountPill(batch, text, startX + (pillW + pillGap) * 0, nextY, pillW, pillH,
+                "100", state.Count100, new Vector4(0.38f, 0.92f, 0.52f, hudAlpha), s, hudAlpha);
+            DrawLabeledCountPill(batch, text, startX + (pillW + pillGap) * 1, nextY, pillW, pillH,
+                "50", state.Count50, new Vector4(1f, 0.78f, 0.28f, hudAlpha), s, hudAlpha);
+            DrawLabeledCountPill(batch, text, startX + (pillW + pillGap) * 2, nextY, pillW, pillH,
+                "MISS", state.CountMiss, new Vector4(1f, 0.36f, 0.40f, hudAlpha), s, hudAlpha);
+
+            nextY += 72f * s;
+        }
+
+        if (settings.ShowHitError)
+        {
+            string timeSuffix = $"{FormatTime(elapsedSec)} / {FormatTime(totalSec)}";
+            DrawHitErrorMeter(batch, text, diff, sim, beatmapTimeMs, clockRate, width, height,
+                pfBottom, true, uiScale, hudAlpha,
+                overrideCy: nextY, urSuffix: timeSuffix);
+        }
+    }
+
+    private static void DrawLabeledCountPill(
+        SpriteBatch batch,
+        GlTextRenderer text,
+        float x,
+        float topY,
+        float w,
+        float h,
+        string label,
+        int val,
+        Vector4 fg,
+        float s,
+        float alpha)
+    {
+        batch.DrawRect(new Vector2(x, topY), new Vector2(w, h), new Vector4(0.06f, 0.08f, 0.13f, 0.85f * alpha));
+        batch.DrawRect(new Vector2(x, topY), new Vector2(w, 4f * s), fg);
+        string caption = string.Create(CultureInfo.InvariantCulture, $"{label}: {val}");
+        text.DrawText(batch, caption, new Vector2(x + w * 0.5f, topY + h * 0.5f + 2f * s), 20f * s, fg,
+            centerX: true, bold: true);
     }
 
     private static string FormatTime(double sec)

@@ -237,13 +237,16 @@ public sealed class PlayfieldScene : IDisposable
         _batch.Flush();
 
         // 2. Playfield projection (512x384 osu!pixels -> screen, safely clamped for 9:16 vertical layouts too)
-        float pfScale = height > width
-            ? MathF.Min((height * 0.72f) / 384f, (width * 0.80f) / 512f)
+        bool isPortrait = height > width;
+        float pfScale = isPortrait
+            ? MathF.Min((height * 0.72f) / 384f, (width * 0.88f) / 512f)
             : MathF.Min((height * 0.80f) / 384f, (width * 0.92f) / 512f);
         float pfWidth = 512f * pfScale;
         float pfHeight = 384f * pfScale;
         float pfLeft = (width - pfWidth) * 0.5f;
-        float pfTop = (height - pfHeight) * 0.5f + height * 0.015f;
+        float pfTop = isPortrait
+            ? height * 0.275f
+            : (height - pfHeight) * 0.5f + height * 0.015f;
 
         float orthoLeft = -pfLeft / pfScale;
         float orthoRight = (width - pfLeft) / pfScale;
@@ -276,7 +279,7 @@ public sealed class PlayfieldScene : IDisposable
         // 8. Draw HUD in screen space
         _batch.Begin(screenProj);
         _hud.DrawHud(_batch, _skin, _textRenderer, _map, _replay, _diff, _sim, _settings,
-            beatmapTimeMs, ClockRate, StartTimeMs, EndTimeMs, width, height);
+            beatmapTimeMs, ClockRate, StartTimeMs, EndTimeMs, width, height, _bgTexture);
         _batch.Flush();
     }
 
@@ -349,16 +352,20 @@ public sealed class PlayfieldScene : IDisposable
             _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
             _batch.Begin(screenProj);
 
-            float pfScale = MathF.Min((height * 0.72f) / 384f, (width * 0.80f) / 512f);
+            float pfScale = MathF.Min((height * 0.72f) / 384f, (width * 0.88f) / 512f);
             float pfW = 512f * pfScale;
             float pfH = 384f * pfScale;
-            float pfTop = (height - pfH) * 0.5f + height * 0.015f;
-            float pad = MathF.Min(pfScale * 44f, MathF.Max(8f, (width - pfW - 28f) * 0.5f));
-            _batch.Draw(
-                _batch.WhiteTexture,
-                new Vector2(width * 0.5f, pfTop + pfH * 0.5f),
-                new Vector2(pfW + pad * 2f, pfH + pad * 2f),
-                new Vector4(0.02f, 0.02f, 0.03f, 0.62f * introMul));
+            float pfTop = height * 0.275f;
+            float padY = MathF.Round(40f * (width / 1080f));
+            float bandTop = pfTop - padY;
+            float bandH = pfH + padY * 2f;
+            _batch.DrawRect(
+                new Vector2(0f, bandTop),
+                new Vector2(width, bandH),
+                new Vector4(0.02f, 0.02f, 0.03f, 0.68f * introMul));
+            Vector4 bandBorder = new Vector4(0.35f, 0.65f, 0.95f, 0.28f * introMul);
+            _batch.DrawRect(new Vector2(0f, bandTop), new Vector2(width, 2f), bandBorder);
+            _batch.DrawRect(new Vector2(0f, bandTop + bandH - 2f), new Vector2(width, 2f), bandBorder);
             return;
         }
 

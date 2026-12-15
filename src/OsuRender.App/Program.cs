@@ -40,7 +40,7 @@ public static class Program
         get
         {
             var v = typeof(Program).Assembly.GetName().Version;
-            if (v == null) return "1.4.1";
+            if (v == null) return "1.4.2";
             return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
     }

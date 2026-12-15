@@ -151,6 +151,7 @@ public sealed class LauncherApp : IDisposable
     private bool _trimEnabled;
     private int _trimStartSec;
     private int _trimEndSec;
+    private volatile bool _findingHighlight;
     private int _resPresetIndex = 1; // 1080p
     private string? _userDefaultSkin;
     private bool _hasUserDefaults;
@@ -2003,34 +2004,34 @@ public sealed class LauncherApp : IDisposable
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelOutputFile);
         ImGui.SameLine(UiTheme.S(14f) + outLabelW);
-        float trimBoxW = UiTheme.S(52f);
-        float trimTotalW = UiTheme.S(14f)
-            + ImGui.GetFrameHeight() + UiTheme.S(6f) + ImGui.CalcTextSize(L10n.LabelTrim).X
-            + UiTheme.S(10f) + ImGui.CalcTextSize(L10n.LabelTrimFrom).X + UiTheme.S(4f) + trimBoxW
-            + UiTheme.S(10f) + ImGui.CalcTextSize(L10n.LabelTrimTo).X + UiTheme.S(4f) + trimBoxW
-            + UiTheme.S(8f);
-        float availAfterLabel = ImGui.GetContentRegionAvail().X;
-        float fileInputW = MathF.Max(UiTheme.S(140f), availAfterLabel - trimTotalW);
-        ImGui.SetNextItemWidth(fileInputW);
+        ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X));
         ImGui.InputText("##OutFile", ref _outputFileName, 256);
 
-        ImGui.SameLine(0f, UiTheme.S(14f));
+        float trimBoxW = UiTheme.S(62f);
         ImGui.Checkbox($"{L10n.LabelTrim}##TrimChk", ref _trimEnabled);
         ImGui.BeginDisabled(!_trimEnabled);
-        ImGui.SameLine(0f, UiTheme.S(10f));
+        ImGui.SameLine(0f, UiTheme.S(14f));
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrimFrom);
-        ImGui.SameLine(0f, UiTheme.S(4f));
+        ImGui.SameLine(0f, UiTheme.S(6f));
         ImGui.SetNextItemWidth(trimBoxW);
         if (ImGui.InputInt("##TrimStart", ref _trimStartSec, 0, 0))
             _trimStartSec = Math.Max(0, _trimStartSec);
-        ImGui.SameLine(0f, UiTheme.S(10f));
+        ImGui.SameLine(0f, UiTheme.S(14f));
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrimTo);
-        ImGui.SameLine(0f, UiTheme.S(4f));
+        ImGui.SameLine(0f, UiTheme.S(6f));
         ImGui.SetNextItemWidth(trimBoxW);
         if (ImGui.InputInt("##TrimEnd", ref _trimEndSec, 0, 0))
             _trimEndSec = Math.Max(0, _trimEndSec);
+        ImGui.EndDisabled();
+
+        bool canFindBest = _selectedReplay != null && _selectedBeatmapExists && !_findingHighlight && _mode == AppMode.Launcher;
+        float bestBtnW = MathF.Max(UiTheme.S(136f), ImGui.CalcTextSize(L10n.BtnBestMoment).X + UiTheme.S(28f));
+        ImGui.SameLine(MathF.Max(UiTheme.S(140f), ImGui.GetWindowWidth() - bestBtnW - UiTheme.S(14f)));
+        ImGui.BeginDisabled(!canFindBest);
+        if (UiTheme.SecondaryButton($"{L10n.BtnBestMoment}##BestMoment", new Vector2(bestBtnW, UiTheme.S(28f))))
+            FindBestMomentAsync();
         ImGui.EndDisabled();
 
         if (_settings.RecentExports.Count > 0)
@@ -2365,6 +2366,53 @@ public sealed class LauncherApp : IDisposable
         int end = Math.Max(0, _trimEndSec);
         double? dur = end > start ? (end - start) : null;
         return (start, dur);
+    }
+
+    private void FindBestMomentAsync()
+    {
+        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplayBeatmapPath) || _findingHighlight)
+            return;
+
+        _findingHighlight = true;
+        Replay capturedReplay = _selectedReplay;
+        string capturedMapPath = _selectedReplayBeatmapPath;
+
+        Task.Run(() =>
+        {
+            var map = BeatmapParser.ParseFile(capturedMapPath);
+            var diff = DifficultyMods.PrepareBeatmapForMods(map, capturedReplay.Mods);
+            var sim = HitSimulator.Simulate(map, capturedReplay, diff);
+            return HighlightFinder.FindBestWindow(map, capturedReplay, diff, sim);
+        }).ContinueWith(t =>
+        {
+            _uiActions.Enqueue(() =>
+            {
+                _findingHighlight = false;
+                if (!t.IsCompletedSuccessfully)
+                {
+                    _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.UnknownError;
+                    return;
+                }
+
+                var win = t.Result;
+                if (win.IsFullReplay)
+                {
+                    _trimEnabled = false;
+                    _trimStartSec = 0;
+                    _trimEndSec = 0;
+                    SetStatus(L10n.StatusBestMomentFull);
+                }
+                else
+                {
+                    _trimEnabled = true;
+                    _trimStartSec = win.StartSec;
+                    _trimEndSec = win.EndSec;
+                    string sTxt = $"{win.StartSec / 60}:{win.StartSec % 60:D2}";
+                    string eTxt = $"{win.EndSec / 60}:{win.EndSec % 60:D2}";
+                    SetStatus(L10n.StatusBestMomentFound(sTxt, eTxt));
+                }
+            });
+        });
     }
 
     private void StartBatchQueue()
