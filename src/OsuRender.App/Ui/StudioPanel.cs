@@ -55,7 +55,9 @@ internal sealed class StudioPanel(AppSettings settings, ClipEditor editor, Beatm
         ImGui.SameLine();
         if (ImGui.Button(editor.Previewing ? T("Stop","Стоп") : T("Play edit","Смотреть итог"), new(130, 29)))
             editor.PreviewOutput(settings.FadeEdges);
-        if (editor.Selected.Count > 0 && display.X > 915)
+        ImGui.SameLine();
+        AudioControls();
+        if (editor.Selected.Count > 0 && display.X > 1080)
         {
             ImGui.SameLine();
             ImGui.TextColored(UiTheme.AccentPink, Summary());
@@ -76,6 +78,52 @@ internal sealed class StudioPanel(AppSettings settings, ClipEditor editor, Beatm
         if (tab == 3) Results();
         ImGui.End();
         return width;
+    }
+
+    private float lastVolume = 1;
+    private (int Id, string Name)[] outputs = [];
+
+    private void AudioControls()
+    {
+        var player = editor.Player;
+        string label = player.AudioError != null ? T("Audio !", "Звук !") :
+            $"{T("Audio", "Звук")} {(int)Math.Round(player.Volume * 100)}%";
+        if (ImGui.Button(label + "###AudioButton", new(108, 29)))
+        {
+            outputs = PreviewPlayer.Devices().ToArray();
+            ImGui.OpenPopup("##audioSettings");
+        }
+        var a = ImGui.GetItemRectMin();
+        var b = ImGui.GetItemRectMax();
+        ImGui.GetWindowDrawList().AddRectFilled(new(a.X, b.Y - 3),
+            new(a.X + (b.X - a.X) * Math.Min(1, player.Peak), b.Y),
+            ImGui.ColorConvertFloat4ToU32(UiTheme.AccentCyan));
+        ImGui.SetNextWindowSize(new(330, 0), ImGuiCond.Always);
+        if (!ImGui.BeginPopup("##audioSettings")) return;
+        ImGui.TextColored(UiTheme.AccentCyan, T("Preview volume", "Громкость предпросмотра"));
+        int volume = (int)Math.Round(player.Volume * 100);
+        ImGui.SetNextItemWidth(165);
+        if (ImGui.SliderInt("##Volume", ref volume, 0, 100, "%d%%")) player.Volume = volume / 100f;
+        ImGui.SameLine();
+        if (ImGui.Button(volume == 0 ? T("Unmute", "Включить") : T("Mute", "Выключить")))
+        {
+            if (volume > 0) { lastVolume = player.Volume; player.Volume = 0; }
+            else player.Volume = lastVolume;
+        }
+        ImGui.Separator();
+        ImGui.TextUnformatted(T("Output device", "Устройство вывода"));
+        string system = T("Windows default", "По умолчанию");
+        if (ImGui.Selectable(system + " · WaveOut", player.Device == -1 && player.Backend == "WaveOut"))
+            player.SwitchOutput(-1);
+        foreach (var device in outputs)
+            if (ImGui.Selectable($"{device.Name}##out{device.Id}", player.Device == device.Id))
+                player.SwitchOutput(device.Id);
+        if (ImGui.Selectable(system + " · WASAPI", player.Backend == "WASAPI"))
+            player.SwitchOutput(-1, true);
+        if (player.AudioError != null) ImGui.TextWrapped(player.AudioError);
+        ImGui.TextWrapped(T("If the meter moves but you hear nothing, check OsuRender in Windows Volume Mixer.",
+            "Если индикатор движется, а звука нет, проверь громкость OsuRender в микшере Windows."));
+        ImGui.EndPopup();
     }
 
     private string Summary()

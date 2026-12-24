@@ -12,6 +12,21 @@ namespace OsuRender.Tests;
 public class StudioTests
 {
     [Fact]
+    public void PreviewWritesStereoPcmAtByteOffsetWithoutChangingExportMix()
+    {
+        float[] input = [.5f, -.5f, .25f, -.25f];
+        var provider = new PreviewPlayer.MixedSampleProvider(new MixedAudio(input, 0, 1)) { Volume = .5f };
+        var output = new PreviewPlayer.FloatOutput(provider);
+        byte[] bytes = Enumerable.Repeat((byte)255, 32).ToArray();
+        Assert.Equal(24, output.Read(bytes, 4, 24));
+        Assert.Equal(.25f, BitConverter.ToSingle(bytes, 4));
+        Assert.Equal(-.25f, BitConverter.ToSingle(bytes, 8));
+        Assert.Equal(0f, BitConverter.ToSingle(bytes, 20));
+        Assert.Equal(255, bytes[28]);
+        Assert.Equal(.5f, input[0]);
+    }
+
+    [Fact]
     public void FadesUseOutputClockAndDipOnlyAtInternalCuts()
     {
         var edit = new EditTimeline(40, [new(20, 6), new(1, 7)], true);

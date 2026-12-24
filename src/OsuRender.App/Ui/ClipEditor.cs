@@ -15,6 +15,7 @@ internal sealed class ClipEditor
     private enum Drag { None, Seek, Start, End }
 
     private readonly PreviewPlayer _player;
+    public PreviewPlayer Player => _player;
     private readonly float[] _density;
     private readonly double[] _misses;
     private Drag _drag;

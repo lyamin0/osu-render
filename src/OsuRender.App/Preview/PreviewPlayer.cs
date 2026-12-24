@@ -9,7 +9,7 @@ public sealed class PreviewPlayer : IDisposable
     private const double OutputLatencyCompensationSec = 0.040;
     private const int SeekFadeInFrames = MixedAudio.SampleRate / 100; // 10ms fade-in after seek
 
-    private sealed class MixedSampleProvider : ISampleProvider
+    internal sealed class MixedSampleProvider : ISampleProvider
     {
         private readonly MixedAudio _audio;
         private long _positionFloat;
@@ -76,6 +76,9 @@ public sealed class PreviewPlayer : IDisposable
             lock (_lock) _edit = edit;
         }
 
+        public volatile float Volume = 1;
+        public volatile float Peak;
+
         public int Read(float[] buffer, int offset, int count)
         {
             lock (_lock)
@@ -115,9 +118,16 @@ public sealed class PreviewPlayer : IDisposable
                 }
                 if (avail < count)
                 {
-                    Array.Clear(buffer, offset + avail, count - avail);
+                    buffer.AsSpan(offset + avail, count - avail).Clear();
                 }
 
+                float volume = Volume, peak = 0;
+                for (int i = offset; i < offset + avail; i++)
+                {
+                    buffer[i] *= volume;
+                    peak = Math.Max(peak, Math.Abs(buffer[i]));
+                }
+                Peak = peak;
                 _anchorFrame = _positionFloat / MixedAudio.Channels;
                 _anchorTimestampTicks = Stopwatch.GetTimestamp();
                 _hasAudioAnchor = true;
@@ -130,7 +140,27 @@ public sealed class PreviewPlayer : IDisposable
     private readonly MixedSampleProvider _provider;
     private readonly Stopwatch _playWatch = new();
     private readonly double _durationSec;
-    private WasapiOut? _output;
+    private IWavePlayer? _output;
+    private volatile IWavePlayer? _failed;
+    private int _device = -1;
+    private bool _retry;
+    public string? AudioError { get; private set; }
+    public string Backend => _output is WaveOutEvent ? "WaveOut" : "WASAPI";
+    public int Device => _device;
+    public float Volume { get => _provider.Volume; set => _provider.Volume = Math.Clamp(value, 0, 1); }
+    public float Peak => _isPlaying && HasAudioDevice ? _provider.Peak : 0;
+
+    public static IEnumerable<(int Id, string Name)> Devices()
+    {
+        var devices = new List<(int, string)>();
+        try
+        {
+            for (int i = 0; i < WaveOut.DeviceCount; i++)
+                devices.Add((i, WaveOut.GetCapabilities(i).ProductName));
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+        return devices;
+    }
     private bool _isPlaying;
     private double _pausedRealSec;
     private double _playStartRealSec;
@@ -145,15 +175,96 @@ public sealed class PreviewPlayer : IDisposable
         _audio = audio;
         _durationSec = Math.Max(0.0, audio.DurationRealMs / 1000.0);
         _provider = new MixedSampleProvider(audio);
+        OpenOutput(true);
+        if (_output == null) OpenOutput(false);
+    }
+
+    private void CloseOutput()
+    {
+        var old = _output;
+        _output = null;
+        if (old == null) return;
+        old.PlaybackStopped -= OnStopped;
+        try { old.Stop(); } catch (Exception ex) { Debug.WriteLine(ex); }
+        try { old.Dispose(); } catch (Exception ex) { Debug.WriteLine(ex); }
+    }
+
+    private void OnStopped(object? sender, StoppedEventArgs args)
+    {
+        if (sender is IWavePlayer player && player == _output)
+        {
+            AudioError = args.Exception?.Message ?? "Audio stream stopped";
+            _failed = player;
+        }
+    }
+
+    // WASAPI's float adapter can pass a byte[] aliased as float[] to ISampleProvider.
+    // Read into a real float buffer before copying the PCM bytes to the device.
+    internal sealed class FloatOutput(ISampleProvider source) : IWaveProvider
+    {
+        public WaveFormat WaveFormat => source.WaveFormat;
+        private float[] samples = [];
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            int floats = count / sizeof(float);
+            if (samples.Length < floats) samples = new float[floats];
+            int bytes = source.Read(samples, 0, floats) * sizeof(float);
+            Buffer.BlockCopy(samples, 0, buffer, offset, bytes);
+            return bytes;
+        }
+    }
+
+    private void OpenOutput(bool wasapi)
+    {
+        CloseOutput();
+        _failed = null;
         try
         {
-            _output = new WasapiOut(NAudio.CoreAudioApi.AudioClientShareMode.Shared, useEventSync: true, latency: 40);
-            _output.Init(_provider);
+            _output = wasapi
+                ? new WasapiOut(NAudio.CoreAudioApi.AudioClientShareMode.Shared, true, 40)
+                : new WaveOutEvent { DeviceNumber = _device, DesiredLatency = 60, NumberOfBuffers = 3 };
+            if (wasapi) _output.Init(new FloatOutput(_provider));
+            else _output.Init(_provider.ToWaveProvider16());
+            _output.PlaybackStopped += OnStopped;
+            AudioError = null;
         }
-        catch
+        catch (Exception ex)
         {
-            try { _output?.Dispose(); } catch { }
-            _output = null;
+            CloseOutput();
+            AudioError = ex.Message;
+        }
+    }
+
+    public void SwitchOutput(int device, bool wasapi = false)
+    {
+        if (_disposed) return;
+        bool resume = _isPlaying;
+        if (resume) Pause();
+        _device = wasapi ? -1 : device;
+        OpenOutput(wasapi);
+        SeekSeconds(_pausedRealSec);
+        if (resume) Play();
+    }
+
+    private void Recover()
+    {
+        if (_retry || _output == null) return;
+        _retry = true;
+        bool alternate = _output is WaveOutEvent;
+        CloseOutput();
+        _device = -1;
+        OpenOutput(alternate);
+        SeekSeconds(_lastPlayingRealSec);
+        StartOutput();
+    }
+
+    private void StartOutput()
+    {
+        try { _output?.Play(); }
+        catch (Exception ex)
+        {
+            AudioError = ex.Message;
+            _failed = _output;
         }
     }
 
@@ -204,6 +315,13 @@ public sealed class PreviewPlayer : IDisposable
     {
         get
         {
+            if (_isPlaying && _output != null && !_retry)
+            {
+                _provider.GetSyncState(out _, out long ticks, out bool active);
+                if (_failed == _output || (_playWatch.Elapsed.TotalSeconds > 1 &&
+                    (!active || Stopwatch.GetElapsedTime(ticks).TotalSeconds > 1)))
+                    Recover();
+            }
             double realSec = ComputeCurrentRealSec(out bool reachedEnd);
             if (reachedEnd && _isPlaying)
             {
@@ -227,7 +345,9 @@ public sealed class PreviewPlayer : IDisposable
         _provider.ResetSyncAnchor((long)(_pausedRealSec * MixedAudio.SampleRate));
         _playWatch.Restart();
         _isPlaying = true;
-        try { _output?.Play(); } catch { }
+        _retry = false;
+        if (_output == null) OpenOutput(false);
+        StartOutput();
     }
 
     public void Pause()
@@ -270,8 +390,6 @@ public sealed class PreviewPlayer : IDisposable
         _disposed = true;
         _isPlaying = false;
         _playWatch.Stop();
-        try { _output?.Stop(); } catch { }
-        try { _output?.Dispose(); } catch { }
-        _output = null;
+        CloseOutput();
     }
 }

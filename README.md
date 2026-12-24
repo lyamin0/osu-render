@@ -22,7 +22,7 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
 
 **Open the editor** → select a replay → **Preview** → **HUD** or **Shorts**. [Editor guide and shortcuts](#preview-editor)
 
-> The screenshots show the `main` branch. If the editor tabs are missing from your installed release, [build the app from source](#build-from-source).
+**New in 1.5.0** · Adjust preview volume or choose an output device under **Audio**. These controls leave the exported mix unchanged.
 
 ---
 
