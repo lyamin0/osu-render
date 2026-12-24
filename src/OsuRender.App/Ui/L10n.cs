@@ -40,6 +40,7 @@ public static class L10n
     public static string CodecShort(VideoCodecType codec) => codec switch
     {
         VideoCodecType.H264Nvenc => "NVENC H.264",
+        VideoCodecType.Av1Nvenc => "NVENC AV1",
         VideoCodecType.HevcNvenc => "NVENC HEVC",
         VideoCodecType.H264Amf => "AMD AMF H.264",
         VideoCodecType.HevcAmf => "AMD AMF HEVC",
@@ -85,13 +86,26 @@ public static class L10n
     public static string BtnRenderMp4 => Pick("Render to MP4", "Рендер в MP4");
 
     // Preview overlay
-    public static string PreviewBackToMenu => Pick("<- Back to launcher (Esc)", "<- Назад в приложение (Esc)");
-    public static string PreviewWindowTitle => Pick("OsuRender - Preview (Esc or X to return)", "OsuRender - предпросмотр (Esc или X - назад)");
-    public static string PreviewPause => Pick("Pause (Space)", "Пауза (Space)");
-    public static string PreviewPlay => Pick("Play (Space)", "Играть (Space)");
-    public static string PreviewHint => Pick(
-        "  Left/Right: +/-5s  |  Drag the bottom bar to seek  |  Esc / X: back",
-        "  Влево/вправо: +/-5с  |  Перемотка нижней полосой  |  Esc / X: назад");
+    public static string PreviewWindowTitle => Pick("OsuRender - Preview & trim", "OsuRender - Предпросмотр и обрезка");
+    public static string PreviewPause => Pick("Pause", "Пауза");
+    public static string PreviewPlay => Pick("Play", "Играть");
+    public static string ClipStart => Pick("In  [I]", "От  [I]");
+    public static string ClipEnd => Pick("Out  [O]", "До  [O]");
+    public static string ClipLoop => Pick("Loop  [L]", "Повтор  [L]");
+    public static string ClipReset => Pick("Reset", "Сброс");
+    public static string ClipCancel => Pick("Cancel", "Отмена");
+    public static string ClipApply => Pick("Apply", "Применить");
+    public static string ClipEditor => Pick("Edit clip", "Обрезать");
+    public static string ClipRange => Pick("Clip", "Отрезок");
+    public static string ClipFull => Pick("Full replay", "Весь реплей");
+    public static string ClipToEnd => Pick("end", "конец");
+    public static string ClipInvalid => Pick("Check the start and end times.", "Проверьте начало и конец отрезка.");
+    public static string ClipChanged => Pick("Replay changed. The trim was not applied.", "Реплей изменился. Обрезка не применена.");
+    public static string ClipHint => Pick(
+        "Drag the pink edges to trim. Bars show note density, red dots mark misses.",
+        "Тяните розовые края для обрезки. Столбцы показывают плотность нот, красные точки отмечают промахи.");
+    public static string ClipKeys => Pick("Space   Play / pause    |    Arrows   ±5 s    |    [,] [.]   One frame",
+        "Пробел   Пауза    |    Стрелки   ±5 с    |    [,] [.]   По кадрам");
 
     // Replays tab
     public static string LabelOsuFolder => Pick("osu! folder:", "Папка osu!:");

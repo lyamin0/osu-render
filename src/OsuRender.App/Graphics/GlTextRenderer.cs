@@ -13,7 +13,8 @@ namespace OsuRender.App.Graphics;
 public sealed class GlTextRenderer : IDisposable
 {
     private readonly GL _gl;
-    private readonly Dictionary<string, GlTexture> _cache = new();
+    private readonly Dictionary<(int Font, int Size, bool Bold, string Text), GlTexture> _cache = new();
+    private readonly Dictionary<(int Font, int Size, bool Bold, char Glyph), GlTexture> _glyphCache = new();
     private readonly List<GlTexture> _scratchGlyphs = new(32);
     private const int MaxCacheEntries = 256;
 
@@ -37,16 +38,17 @@ public sealed class GlTextRenderer : IDisposable
 
         // Quantize font size to integer px so cache hits nicely
         int sizeKey = Math.Clamp((int)MathF.Round(fontSizePx), 10, 160);
-        string key = $"{sizeKey}:{(bold ? 'B' : 'R')}:{text}";
+        var key = (batch.Style?.Font ?? 0, sizeKey, bold, text);
 
         if (!_cache.TryGetValue(key, out var tex))
         {
-            if (_cache.Count >= MaxCacheEntries)
+            if (_cache.Count + _glyphCache.Count >= MaxCacheEntries)
             {
-                foreach (var old in _cache.Values) old.Dispose();
-                _cache.Clear();
+                // A pending draw run can still refer to these texture handles.
+                batch.Flush();
+                ClearTextures();
             }
-            tex = RasterizeText(text, sizeKey, bold);
+            tex = RasterizeText(key.Item1, text, sizeKey, bold);
             _cache[key] = tex;
         }
 
@@ -56,7 +58,7 @@ public sealed class GlTextRenderer : IDisposable
         float cx = centerX ? anchor.X : rightAlign ? anchor.X - w * 0.5f : anchor.X + w * 0.5f;
         float cy = anchor.Y;
 
-        if (shadow)
+        if (shadow && batch.Style?.Shadow != false)
         {
             float off = Math.Max(1f, fontSizePx * 0.07f);
             batch.Draw(tex, new Vector2(cx + off, cy + off), new Vector2(w, h), new Vector4(0f, 0f, 0f, color.W * 0.65f));
@@ -86,11 +88,11 @@ public sealed class GlTextRenderer : IDisposable
         for (int i = 0; i < text.Length; i++)
         {
             char c = text[i];
-            string key = $"{sizeKey}:{(bold ? 'B' : 'R')}:ch:{c}";
-            if (!_cache.TryGetValue(key, out var tex))
+            var key = (batch.Style?.Font ?? 0, sizeKey, bold, c);
+            if (!_glyphCache.TryGetValue(key, out var tex))
             {
-                tex = RasterizeText(c.ToString(), sizeKey, bold, tight: true);
-                _cache[key] = tex;
+                tex = RasterizeText(key.Item1, c.ToString(), sizeKey, bold, tight: true);
+                _glyphCache[key] = tex;
             }
             _scratchGlyphs.Add(tex);
             totalW += tex.Width * scale * 0.85f;
@@ -103,16 +105,16 @@ public sealed class GlTextRenderer : IDisposable
             float w = g.Width * scale;
             float h = g.Height * scale;
             float adv = w * 0.85f;
-            if (shadow)
+            if (shadow && batch.Style?.Shadow != false)
                 batch.Draw(g, new Vector2(x + adv * 0.5f + 1.5f, anchor.Y + 1.5f), new Vector2(w, h), new Vector4(0, 0, 0, color.W * 0.6f));
             batch.Draw(g, new Vector2(x + adv * 0.5f, anchor.Y), new Vector2(w, h), color);
             x += adv;
         }
     }
 
-    private GlTexture RasterizeText(string text, int fontSizePx, bool bold, bool tight = false)
+    private GlTexture RasterizeText(int fontIndex, string text, int fontSizePx, bool bold, bool tight = false)
     {
-        using var font = new Font("Segoe UI", fontSizePx, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+        using var font = new Font(OsuRender.Core.Settings.HudStyle.Fonts[fontIndex], fontSizePx, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
         using var measureBmp = new Bitmap(1, 1, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using var measureG = System.Drawing.Graphics.FromImage(measureBmp);
         measureG.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
@@ -157,9 +159,13 @@ public sealed class GlTextRenderer : IDisposable
         return new GlTexture(_gl, w, h, rgba, is2x: false, mipmaps: false);
     }
 
-    public void Dispose()
+    public void Dispose() => ClearTextures();
+
+    private void ClearTextures()
     {
         foreach (var tex in _cache.Values) tex.Dispose();
+        foreach (var tex in _glyphCache.Values) tex.Dispose();
         _cache.Clear();
+        _glyphCache.Clear();
     }
 }

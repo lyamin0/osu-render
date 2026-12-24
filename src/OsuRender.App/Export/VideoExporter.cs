@@ -50,6 +50,7 @@ public sealed class VideoExporter : IDisposable
     private const string Nv12Frag = """
         #version 330 core
         uniform sampler2D uTex;
+        uniform float uGain;
         uniform int uWidth;
         uniform int uHeight;
         out float FragColor;
@@ -58,13 +59,13 @@ public sealed class VideoExporter : IDisposable
             int py = int(gl_FragCoord.y);
             if (py < uHeight) {
                 vec2 uv = vec2((float(px) + 0.5) / float(uWidth), 1.0 - (float(py) + 0.5) / float(uHeight));
-                vec3 rgb = texture(uTex, uv).rgb;
+                vec3 rgb = texture(uTex, uv).rgb * uGain;
                 FragColor = clamp(0.0627451 + 0.1825859 * rgb.r + 0.6142306 * rgb.g + 0.0620071 * rgb.b, 16.0 / 255.0, 235.0 / 255.0);
             } else {
                 int uvRow = py - uHeight;
                 int pairX = px & ~1;
                 vec2 uv = vec2((float(pairX) + 1.0) / float(uWidth), 1.0 - (float(uvRow) * 2.0 + 1.0) / float(uHeight));
-                vec3 rgb = texture(uTex, uv).rgb;
+                vec3 rgb = texture(uTex, uv).rgb * uGain;
                 if ((px & 1) == 0) {
                     FragColor = clamp(0.5019608 - 0.1006437 * rgb.r - 0.3385720 * rgb.g + 0.4392157 * rgb.b, 16.0 / 255.0, 240.0 / 255.0);
                 } else {
@@ -115,6 +116,11 @@ public sealed class VideoExporter : IDisposable
     public string? ErrorMessage { get; private set; }
     public string FfmpegLog { get; private set; } = string.Empty;
 
+    // Optional read-only tap for pixel equivalence tests. Buffers return to the pool after Write.
+    internal delegate void FrameObserver(ReadOnlySpan<byte> nv12);
+    internal FrameObserver? ObserveFrame { get; set; }
+
+    private readonly EditTimeline? _edit;
     private readonly double _startBeatmapMs;
     private readonly double _stepBeatmapMs;
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
@@ -176,6 +182,7 @@ public sealed class VideoExporter : IDisposable
     public static string ResolveCodec(VideoCodecType choice) => choice switch
     {
         VideoCodecType.H264Nvenc => ProbeEncoder("h264_nvenc") ? "h264_nvenc" : "libx264",
+        VideoCodecType.Av1Nvenc => ProbeEncoder("av1_nvenc") ? "av1_nvenc" : "libx264",
         VideoCodecType.HevcNvenc => ProbeEncoder("hevc_nvenc") ? "hevc_nvenc" : "libx264",
         VideoCodecType.H264Amf => ProbeEncoder("h264_amf") ? "h264_amf" : "libx264",
         VideoCodecType.HevcAmf => ProbeEncoder("hevc_amf") ? "hevc_amf" : "libx264",
@@ -202,7 +209,8 @@ public sealed class VideoExporter : IDisposable
         double startOffsetRealSec = 0.0,
         string? preWrittenWavPath = null,
         string? preResolvedCodec = null,
-        int motionBlurSamples = 1)
+        int motionBlurSamples = 1,
+        bool preWrittenWavIsTrimmed = false, EditTimeline? edit = null, int nvencPreset = 4)
     {
         _gl = gl;
         _scene = scene;
@@ -216,12 +224,21 @@ public sealed class VideoExporter : IDisposable
         if (!string.IsNullOrEmpty(outDir))
             Directory.CreateDirectory(outDir);
 
-        double durationSec = Math.Max(0.1, audio.DurationRealMs / 1000.0 - startOffsetRealSec);
+        _edit = edit;
+        if (edit != null)
+        {
+            startOffsetRealSec = 0;
+            maxDurationRealSec = edit.Duration;
+        }
+        double durationSec = audio.DurationRealMs / 1000.0 - startOffsetRealSec;
         if (maxDurationRealSec.HasValue)
             durationSec = Math.Min(durationSec, maxDurationRealSec.Value);
 
-        TotalFrames = Math.Max(1, (int)Math.Ceiling(durationSec * Fps));
-        _startBeatmapMs = audio.StartBeatmapMs + startOffsetRealSec * 1000.0 * audio.ClockRate;
+        if (startOffsetRealSec < 0 || !double.IsFinite(durationSec) || durationSec <= 0)
+            throw new ArgumentException(Ui.L10n.ClipInvalid);
+        // Subtracting fractional in/out points can put an exact frame boundary a few ulps above an integer.
+        TotalFrames = Math.Max(1, (int)Math.Ceiling(durationSec * Fps - 1e-8));
+        _startBeatmapMs = audio.BeatmapTimeFromRealSeconds(startOffsetRealSec);
         _stepBeatmapMs = (1000.0 / Fps) * audio.ClockRate;
 
         _tempWavPath = preWrittenWavPath ?? Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
@@ -243,7 +260,7 @@ public sealed class VideoExporter : IDisposable
                 throw new IOException(Ui.L10n.ErrOutputFileLocked);
 
             if (preWrittenWavPath == null)
-                audio.WriteWav(_tempWavPath);
+                audio.WriteWav(_tempWavPath, startOffsetRealSec, maxDurationRealSec, edit);
 
             _fbo = new GlFramebuffer(gl, Width, Height, samples: 4, withDepth: false, withFlipTarget: false);
             _fullscreenVao = _gl.GenVertexArray();
@@ -302,10 +319,16 @@ public sealed class VideoExporter : IDisposable
             psi.ArgumentList.Add(Fps.ToString());
             psi.ArgumentList.Add("-i");
             psi.ArgumentList.Add("-");
-            if (startOffsetRealSec > 0.0)
+            if (startOffsetRealSec > 0.0 && preWrittenWavPath != null && !preWrittenWavIsTrimmed)
             {
                 psi.ArgumentList.Add("-ss");
                 psi.ArgumentList.Add(startOffsetRealSec.ToString(CultureInfo.InvariantCulture));
+            }
+            if (maxDurationRealSec.HasValue)
+            {
+                // Limit the WAV input itself. With -shortest alone AAC may extend past the out point.
+                psi.ArgumentList.Add("-t");
+                psi.ArgumentList.Add(durationSec.ToString(CultureInfo.InvariantCulture));
             }
             psi.ArgumentList.Add("-i");
             psi.ArgumentList.Add(_tempWavPath);
@@ -319,18 +342,31 @@ public sealed class VideoExporter : IDisposable
             psi.ArgumentList.Add("tv");
 
             int clampedQ = Math.Clamp(quality, 10, 40);
-            if (CodecUsed is "h264_nvenc" or "hevc_nvenc")
+            if (CodecUsed is "h264_nvenc" or "hevc_nvenc" or "av1_nvenc")
             {
                 psi.ArgumentList.Add("-c:v");
                 psi.ArgumentList.Add(CodecUsed);
                 psi.ArgumentList.Add("-preset");
-                psi.ArgumentList.Add("p4");
+                psi.ArgumentList.Add($"p{Math.Clamp(nvencPreset, 1, 7)}");
                 psi.ArgumentList.Add("-rc");
                 psi.ArgumentList.Add("vbr");
                 psi.ArgumentList.Add("-cq");
                 psi.ArgumentList.Add(clampedQ.ToString());
                 psi.ArgumentList.Add("-b:v");
                 psi.ArgumentList.Add("0");
+                if (CodecUsed == "av1_nvenc")
+                {
+                    // With unconstrained VBR the driver may tag even small clips as 7.3,
+                    // which the bundled libaom decoder rejects.
+                    long pixels = (long)Width * Height;
+                    long rate = pixels * Fps;
+                    int side = Math.Max(Width, Height);
+                    string level = side <= 4352 && pixels <= 8912896 && rate <= 534773760 ? "5.1"
+                        : side <= 4352 && pixels <= 8912896 && rate <= 1069547520 ? "5.2"
+                        : rate <= 2139095040 ? "6.1" : "6.2";
+                    psi.ArgumentList.Add("-level");
+                    psi.ArgumentList.Add(level);
+                }
                 if (CodecUsed == "hevc_nvenc")
                 {
                     psi.ArgumentList.Add("-tag:v");
@@ -423,6 +459,7 @@ public sealed class VideoExporter : IDisposable
                         _freeBuffers.Writer.TryWrite(buf);
                         continue;
                     }
+                    ObserveFrame?.Invoke(buf);
                     _ffmpegStdin!.Write(buf, 0, buf.Length);
                     _freeBuffers.Writer.TryWrite(buf);
                 }
@@ -487,6 +524,13 @@ public sealed class VideoExporter : IDisposable
     private unsafe void StepSingleFrame()
     {
         double beatmapTimeMs = _startBeatmapMs + CurrentFrame * _stepBeatmapMs;
+        float gain = 1;
+        if (_edit != null)
+        {
+            var point = _edit.At(CurrentFrame / (double)Fps, 1d / Fps);
+            beatmapTimeMs = _startBeatmapMs + point.Source * Fps * _stepBeatmapMs;
+            gain = point.Gain;
+        }
         uint srcTex;
         if (_motionBlurSamples <= 1)
         {
@@ -540,6 +584,7 @@ public sealed class VideoExporter : IDisposable
         _gl.ActiveTexture(TextureUnit.Texture0);
         _gl.BindTexture(TextureTarget.Texture2D, srcTex);
         _nv12Shader.SetInt("uTex", 0);
+        _nv12Shader.SetFloat("uGain", gain);
         _nv12Shader.SetInt("uWidth", Width);
         _nv12Shader.SetInt("uHeight", Height);
 
@@ -548,10 +593,11 @@ public sealed class VideoExporter : IDisposable
         _gl.BindVertexArray(0);
 
         int pboIdx = CurrentFrame % PboCount;
-        _gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _nv12Fbo);
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[pboIdx]);
         _gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
-        _gl.ReadPixels(0, 0, (uint)Width, (uint)_nv12Height, PixelFormat.Red, PixelType.UnsignedByte, null);
+        // The entire texture holds one packed NV12 frame, so read it into the PBO directly.
+        _gl.BindTexture(TextureTarget.Texture2D, _nv12Tex);
+        _gl.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Red, PixelType.UnsignedByte, null);
 
         if (CurrentFrame >= PboCount - 1)
         {
@@ -572,19 +618,9 @@ public sealed class VideoExporter : IDisposable
             return;
 
         _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, _pbos[pboIdx]);
-        void* ptr = _gl.MapBuffer(BufferTargetARB.PixelPackBuffer, BufferAccessARB.ReadOnly);
-        if (ptr == null)
-        {
-            _gl.BindBuffer(BufferTargetARB.PixelPackBuffer, 0);
-            _freeBuffers.Writer.TryWrite(buf);
-            throw new InvalidOperationException("Failed to map OpenGL pixel pack buffer.");
-        }
-
+        // Let the driver copy into the reusable pipe buffer without mapping the PBO in managed code.
         fixed (byte* dst = buf)
-        {
-            System.Buffer.MemoryCopy(ptr, dst, _byteSize, _byteSize);
-        }
-        _gl.UnmapBuffer(BufferTargetARB.PixelPackBuffer);
+            _gl.GetBufferSubData(BufferTargetARB.PixelPackBuffer, 0, (nuint)_byteSize, dst);
 
         if (_writerError != null)
         {

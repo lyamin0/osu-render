@@ -44,6 +44,7 @@ public sealed class SliderRenderer : IDisposable
 
     private const int ConeSegments = 64;
     private const float SkirtFactor = 1.12f;
+    private static readonly Vector2[] ConeDirections = BuildConeDirections();
 
     private readonly GL _gl;
     private readonly GlShader _coneShader;
@@ -440,18 +441,29 @@ public sealed class SliderRenderer : IDisposable
         EmitCone(points[^1] + offset, outerR, outVerts);
     }
 
+    private static Vector2[] BuildConeDirections()
+    {
+        // Keep the original angle calculation (including the last vertex at 2 pi).
+        var directions = new Vector2[ConeSegments + 1];
+        for (int i = 0; i <= ConeSegments; i++)
+        {
+            float angle = i * (2f * MathF.PI / ConeSegments);
+            directions[i] = new Vector2(MathF.Cos(angle), MathF.Sin(angle));
+        }
+        return directions;
+    }
+
     private static void EmitCone(Vector2 center, float radius, List<ConeVertex> outVerts)
     {
+        Vector2 p0 = center + ConeDirections[0] * radius;
         for (int s = 0; s < ConeSegments; s++)
         {
-            float a0 = s * (2f * MathF.PI / ConeSegments);
-            float a1 = (s + 1) * (2f * MathF.PI / ConeSegments);
-            Vector2 p0 = center + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * radius;
-            Vector2 p1 = center + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * radius;
+            Vector2 p1 = center + ConeDirections[s + 1] * radius;
 
             outVerts.Add(new ConeVertex { Pos = center, Dist = 0f });
             outVerts.Add(new ConeVertex { Pos = p0, Dist = SkirtFactor });
             outVerts.Add(new ConeVertex { Pos = p1, Dist = SkirtFactor });
+            p0 = p1;
         }
     }
 

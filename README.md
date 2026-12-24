@@ -6,7 +6,7 @@
 
 **Offline osu!standard replay renderer and real-time preview for Windows**
 
-Turn `.osr` replays into polished MP4 videos, preview gameplay with synchronized audio, and tune the look before exporting.
+Render an `.osr` replay and its `.osu` beatmap to MP4. Trim the replay, arrange the HUD and combine highlights in a single preview window.
 
 [![CI](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml/badge.svg)](https://github.com/lyamin0/osu-render/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/lyamin0/osu-render?color=FF5C9E&label=Download)](https://github.com/lyamin0/osu-render/releases/latest)
@@ -20,6 +20,10 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
 
 </div>
 
+**Open the editor** → select a replay → **Preview** → **HUD** or **Shorts**. [Editor guide and shortcuts](#preview-editor)
+
+> The screenshots show the `main` branch. If the editor tabs are missing from your installed release, [build the app from source](#build-from-source).
+
 ---
 
 ## Screenshots
@@ -27,6 +31,17 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
 <p align="center">
   <img src="docs/assets/gameplay-eden.webp" alt="OsuRender gameplay preview" width="100%" />
 </p>
+
+<p align="center">
+  <img src="docs/assets/hud-editor-en.png" alt="Moving and scaling the live PP counter on the HUD grid" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/shorts-editor-en.png" alt="Shorts timeline with two 15-second highlights selected" width="100%" />
+</p>
+
+<details>
+<summary>Launcher and sample renders</summary>
 
 <p align="center">
   <img src="docs/assets/launcher.png" alt="OsuRender launcher" width="100%" />
@@ -43,13 +58,15 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
   <img src="docs/assets/render-shorts.png" alt="Vertical 9:16 Shorts render" width="320" />
 </p>
 
+</details>
+
 ---
 
 ## Highlights
 
 - **Replay video export:** render osu!standard `.osr` replays with their `.osu` beatmaps to MP4 at resolutions up to 4K, common frame rates up to 240 FPS, and a dedicated vertical 9:16 TikTok/Shorts layout with safe zones, full-width playfield band, cover card, and centered key/hit-error overlay.
 - **GPU encoding:** NVIDIA NVENC, AMD AMF, and Intel QSV, with automatic fallback to `libx264`. Optional 2x/4x/8x motion blur.
-- **Best Moment auto-trim & smooth live PP:** find the highest-intensity 30-second highlight clip in one click and render a smoothly animated live PP counter, UR meter, strain graph, and end-of-play results screen.
+- **Best Moment auto-trim & smooth live PP:** find the highest-intensity 52-second highlight clip in one click and render a smoothly animated live PP counter, UR meter, strain graph, and end-of-play results screen.
 - **Separate real-time preview:** the preview opens in its own window while the launcher stays open. Preview audio is synchronized; pause, seek with the arrow keys, or drag the timeline. Close the preview with Esc or its window close button.
 - **Two cursor trail styles:** osu!-authentic, time-spaced fading stamps, or a longer, smoother continuous ribbon.
 - **Skins and gameplay visuals:** osu! skin assets, HD textures, combo colors, slider animation, hitsounds, mods, and configurable HUD elements.
@@ -65,14 +82,31 @@ Windows x64 · self-contained · FFmpeg included · no administrator rights requ
 
 The installer includes the .NET 8 runtime and FFmpeg. Existing installations can use the in-app update notification.
 
-## Preview controls
+## Preview editor
+
+- **HUD** lets you drag visible widgets, snap to edges and change scale, tint, opacity, text font and shadow. Pick the output aspect ratio before opening Preview. Save and load JSON presets containing separate landscape and portrait layouts.
+- **Shorts** suggests highlights for a 3–60 second clip length. Click to preview a suggestion, check it to include it or add a manual range. A nonempty selection replaces the trim range. Overlapping ranges merge and separate clips play in chronological order with short dips to black and silence.
+- **Fade 3s** fades both picture and sound at the outer edges of the entire edit. On edits shorter than six seconds each fade takes half the running time. Use **Play edit** to preview the result.
+- **Results** compares the simulation with the .osr header and marks differences in pink.
+
+Click **Apply** to keep changes. Queue entries retain independent settings. The video tab supports NVENC presets P1–P7 (default P4) and optional NVENC AV1 with libx264 fallback.
+
+### Visual trimming
+
+Open **Preview** or click **Edit clip** in the video settings. The preview keeps your export aspect ratio, including 9:16. Bars below the video show note density and red dots mark misses. Drag the pink handles to trim the clip. You can also start with **Best moment** in the launcher.
+
+Click **Apply**, then **Render to MP4** or **+ Queue**. To keep several clips from one replay, queue each selection separately. Choose **Reset** then **Apply** to restore the full replay.
 
 | Input | Action |
 | --- | --- |
 | `Space` | Play / pause |
 | `Left` / `Right` | Seek by 5 seconds |
-| Drag the bottom timeline | Scrub to a position |
-| `Esc` or close button | Close preview and return to the launcher |
+| Click or drag on the timeline | Scrub anywhere, including outside the selection |
+| `I` / `O` | Set the in / out point at the playhead |
+| `,` / `.` | Step back / forward by one frame at the export FPS |
+| `L` | Toggle looping the selection |
+| `Enter` | Apply the trim and return to the launcher |
+| `Esc` or close button | Discard edits and close preview |
 
 ## Command-line rendering
 
@@ -85,6 +119,8 @@ OsuRender.exe --render `
 ```
 
 Optional arguments include `--skin`, `--quality`, and `--motion-blur`. Run `OsuRender.exe --render` without required paths to print the full usage line.
+
+Use `--codec Av1Nvenc` for AV1 on supported NVIDIA GPUs. If the encoder is unavailable, the app falls back to H.264 via `libx264`.
 
 ## Build from source
 

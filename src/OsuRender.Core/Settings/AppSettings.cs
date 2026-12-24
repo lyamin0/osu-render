@@ -12,7 +12,8 @@ public enum VideoCodecType
     HevcAmf,
     H264Qsv,
     HevcQsv,
-    LibX264
+    LibX264,
+    Av1Nvenc
 }
 
 public enum CursorTrailStyle
@@ -74,6 +75,10 @@ public sealed class AppSettings
     public int VideoHeight { get; set; } = 1080;
     public int Fps { get; set; } = 60;
     public VideoCodecType Codec { get; set; } = VideoCodecType.AutoNvenc;
+    public bool FadeEdges { get; set; }
+    public int NvencPreset { get; set; } = 4;
+    public HudLayout Hud { get; set; } = new();
+    public AppSettings Snapshot() => JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(this, JsonOptions), JsonOptions)!;
     public int Quality { get; set; } = 20;
 
     public float MusicVolume { get; set; } = DefaultMusicVolume;
@@ -130,6 +135,9 @@ public sealed class AppSettings
 
     public void ValidateAndNormalize()
     {
+        NvencPreset = Math.Clamp(NvencPreset, 1, 7);
+        Hud ??= new();
+        Hud.Normalize();
         OsuPath ??= string.Empty;
         SelectedSkin ??= string.Empty;
         OutputFolder = string.IsNullOrWhiteSpace(OutputFolder) ? GetDefaultOutputFolder() : OutputFolder;
@@ -185,6 +193,9 @@ public sealed class AppSettings
         VideoHeight = source.VideoHeight;
         Fps = source.Fps;
         Codec = source.Codec;
+        FadeEdges = source.FadeEdges;
+        NvencPreset = source.NvencPreset;
+        Hud = source.Hud.Clone();
         Quality = source.Quality;
 
         MusicVolume = source.MusicVolume;

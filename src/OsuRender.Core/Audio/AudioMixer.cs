@@ -29,13 +29,28 @@ public sealed class MixedAudio
     public double RealSecondsFromBeatmapTime(double beatmapMs) =>
         (beatmapMs - StartBeatmapMs) / ClockRate / 1000.0;
 
-    public void WriteWav(string path)
+    public void WriteWav(string path) => WriteWav(path, 0, null);
+
+    public void WriteWav(string path, double startSeconds, double? durationSeconds, EditTimeline? edit = null)
     {
+        int frames = Samples.Length / Channels;
+        if (!double.IsFinite(startSeconds) || startSeconds < 0 || (startSeconds > 0 && startSeconds >= frames / (double)SampleRate))
+            throw new ArgumentOutOfRangeException(nameof(startSeconds));
+        if (durationSeconds is double length && (!double.IsFinite(length) || length <= 0))
+            throw new ArgumentOutOfRangeException(nameof(durationSeconds));
+        int first = (int)Math.Min(Math.Max(0, frames - 1), Math.Round(startSeconds * SampleRate, MidpointRounding.AwayFromZero));
+        int count = durationSeconds.HasValue
+            ? (int)Math.Min(frames - first, Math.Max(1, Math.Ceiling(durationSeconds.Value * SampleRate - 1e-8)))
+            : frames - first;
+
+        if (edit != null) count = (int)Math.Ceiling(edit.Duration * SampleRate - 1e-8);
         using var fs = File.Create(path);
         using var bw = new BinaryWriter(fs, Encoding.ASCII);
 
         // Write 16-bit PCM WAV (fast, universally supported by ffmpeg AAC encoder)
-        int sampleCount = Samples.Length;
+        int sampleCount = count * Channels;
+        int source = first * Channels;
+        float gain = 1;
         int dataBytes = sampleCount * 2;
         bw.Write(Encoding.ASCII.GetBytes("RIFF"));
         bw.Write(36 + dataBytes);
@@ -55,7 +70,13 @@ public sealed class MixedAudio
         int bufPos = 0;
         for (int i = 0; i < sampleCount; i++)
         {
-            float clamped = Math.Clamp(Samples[i], -1f, 1f);
+            if (edit != null && i % Channels == 0)
+            {
+                var point = edit.At((i / Channels) / (double)SampleRate, 1d / SampleRate);
+                source = Math.Clamp((int)Math.Round(point.Source * SampleRate), 0, frames - 1) * Channels;
+                gain = point.Gain;
+            }
+            float clamped = Math.Clamp(Samples[source++] * gain, -1f, 1f);
             short s16 = (short)(clamped * 32767f);
             buf[bufPos++] = (byte)(s16 & 0xFF);
             buf[bufPos++] = (byte)((s16 >> 8) & 0xFF);
@@ -104,7 +125,8 @@ public static class AudioMixer
             : 5000.0;
         double endBeatmapMs = Math.Max(musicBeatmapMs, lastObjEnd);
 
-        bool endedEarly = replayEndBeatmapMs.HasValue && map.HitObjects.Count > 0 && replayEndBeatmapMs.Value < mapLastObjEnd - 1500.0;
+        bool endedEarly = replayEndBeatmapMs.HasValue && map.HitObjects.Count > 0 &&
+            (sim.EndedEarly || replayEndBeatmapMs.Value < mapLastObjEnd - 1500.0);
         if (endedEarly)
         {
             endBeatmapMs = Math.Max(startBeatmapMs + 1000.0 * clockRate, replayEndBeatmapMs!.Value + 1500.0 * clockRate);

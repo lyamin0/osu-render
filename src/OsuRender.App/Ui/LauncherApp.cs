@@ -54,19 +54,18 @@ public sealed class LauncherApp : IDisposable
         string ReplayPath,
         string BeatmapPath,
         string DisplayLabel,
-        string SkinName,
-        int Width,
-        int Height,
-        int Fps,
-        VideoCodecType Codec,
-        int Quality,
-        int MotionBlurSamples,
         string OutputPath,
         double StartOffsetRealSec,
-        double? MaxDurationRealSec);
+        double? MaxDurationRealSec,
+        AppSettings Settings,
+        Cut[] Cuts);
 
     private sealed class PreparedSession
     {
+        public required string CacheKey { get; init; }
+        public required AppSettings Settings { get; init; }
+        public required Cut[] Cuts { get; init; }
+        public EditTimeline? Edit { get; init; }
         public required Beatmap Map { get; init; }
         public required Replay Replay { get; init; }
         public required BeatmapDifficulty Difficulty { get; init; }
@@ -126,8 +125,10 @@ public sealed class LauncherApp : IDisposable
     private bool _isRenderingQueue;
     private int _queueCurrentIndex;
     private int _queueTotalCount;
-    private bool _isScrubbingPreview;
-    private bool _wasPlayingBeforeScrub;
+    private ClipEditor? _clipEditor;
+    private StudioPanel? _studio;
+    private Cut[] _montage = [];
+    private GlFramebuffer? _previewTarget;
 
     private readonly Dictionary<string, string> _droppedBeatmapsByMd5 = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _droppedTitlesByMd5 = new(StringComparer.OrdinalIgnoreCase);
@@ -149,8 +150,8 @@ public sealed class LauncherApp : IDisposable
 
     private string _outputFileName = "render.mp4";
     private bool _trimEnabled;
-    private int _trimStartSec;
-    private int _trimEndSec;
+    private double _trimStartSec;
+    private double _trimEndSec;
     private volatile bool _findingHighlight;
     private int _resPresetIndex = 1; // 1080p
     private string? _userDefaultSkin;
@@ -433,7 +434,7 @@ public sealed class LauncherApp : IDisposable
                         _errorMessage = L10n.ErrOnlyStandard;
                         return;
                     }
-                    _selectedReplay = replay;
+                    SelectReplay(replay);
                     _selectedReplayIndex = -1;
                     ResolveSelectedReplayBeatmap();
                     SetStatus(L10n.StatusReplayLoaded(Path.GetFileName(path)));
@@ -490,6 +491,9 @@ public sealed class LauncherApp : IDisposable
     private void SelectReplayFromLibrary(int index)
     {
         if (index < 0 || index >= _library.Replays.Count) return;
+        if (IsPreviewOpen && !_selectionLoading && index == _selectedReplayIndex && _selectedReplay != null &&
+            string.Equals(_selectedReplay.FilePath, _library.Replays[index].FilePath, StringComparison.OrdinalIgnoreCase))
+            return;
         _selectedReplayIndex = index;
         var entry = _library.Replays[index];
         int seq = ++_selectionSeq;
@@ -509,17 +513,31 @@ public sealed class LauncherApp : IDisposable
                 if (!t.IsCompletedSuccessfully)
                 {
                     _errorMessage = L10n.ErrFileRead(t.Exception?.GetBaseException().Message ?? "Error");
+                    _selectedReplay = null;
+                    _trimEnabled = false;
                     return;
                 }
-                _selectedReplay = t.Result;
+                SelectReplay(t.Result);
                 if (!_selectedBeatmapExists)
                     ResolveSelectedReplayBeatmap();
                 else if (_selectedReplayBeatmapPath != null)
-                    QueueSelectedReplayMetricsCalc(_selectedReplayBeatmapPath, _selectedReplay);
+                    QueueSelectedReplayMetricsCalc(_selectedReplayBeatmapPath, t.Result);
                 QueueCardBackgroundLoad(_selectedReplayBeatmapPath);
                 UpdateDefaultOutputName();
             });
         });
+    }
+
+    private void SelectReplay(Replay replay)
+    {
+        _errorMessage = string.Empty;
+        if (!string.Equals(_selectedReplay?.FilePath, replay.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            _trimEnabled = false;
+            _trimStartSec = _trimEndSec = 0;
+            _montage = [];
+        }
+        _selectedReplay = replay;
     }
 
     private void SetSelectedBeatmapPath(string? path)
@@ -636,51 +654,37 @@ public sealed class LauncherApp : IDisposable
 
     private void OnKeyDown(IKeyboard keyboard, Key key, int arg3)
     {
-        if (_previewPlayer == null || _activeSession == null)
-            return;
-
         if (key is Key.Escape or Key.X)
             ExitPreview();
-        else if (key == Key.Space)
-            _previewPlayer.TogglePause();
-        else if (key == Key.Left)
-            _previewPlayer.SeekBeatmapMs(_previewPlayer.CurrentBeatmapMs - 5000.0 * _activeSession.Difficulty.ClockRate);
-        else if (key == Key.Right)
-            _previewPlayer.SeekBeatmapMs(_previewPlayer.CurrentBeatmapMs + 5000.0 * _activeSession.Difficulty.ClockRate);
+        else if (key == Key.Enter)
+            ApplyPreviewClip();
+        else
+            _clipEditor?.HandleKey(key);
     }
 
-    private void OnMouseDown(IMouse mouse, MouseButton button)
+    private void ApplyPreviewClip()
     {
-        if (_previewPlayer == null || _activeSession == null || _previewWindow == null)
-            return;
-        if (button != MouseButton.Left) return;
-
-        nint prevImGui = ImGui.GetCurrentContext();
-        _previewImgui?.MakeCurrent();
-        try
+        if (_clipEditor == null || _activeSession == null) return;
+        // The launcher stays interactive while the separate preview window is open.
+        if (_selectionLoading || !ReferenceEquals(_activeSession.Replay, _selectedReplay)
+            || !string.Equals(_activeSession.Map.FilePath, _selectedReplayBeatmapPath, StringComparison.OrdinalIgnoreCase))
         {
-            if (ImGui.GetIO().WantCaptureMouse) return;
-
-            int w = Math.Max(1, _previewWindow.Size.X);
-            int h = Math.Max(1, _previewWindow.Size.Y);
-            if (mouse.Position.Y >= h - UiTheme.S(28f))
-            {
-                _isScrubbingPreview = true;
-                _wasPlayingBeforeScrub = _previewPlayer.IsPlaying;
-                if (_wasPlayingBeforeScrub)
-                    _previewPlayer.Pause();
-
-                double frac = Math.Clamp(mouse.Position.X / w, 0.0, 1.0);
-                double targetMs = _activeSession.Audio.StartBeatmapMs +
-                                  frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
-                _previewPlayer.SeekBeatmapMs(targetMs);
-            }
+            _errorMessage = L10n.ClipChanged;
         }
-        finally
+        else
         {
-            if (prevImGui != 0)
-                ImGui.SetCurrentContext(prevImGui);
+            var range = _clipEditor.Range;
+            _montage = _clipEditor.Selected.ToArray();
+            _settings.Hud = _activeSession.Settings.Hud.Clone();
+            _settings.FadeEdges = _activeSession.Settings.FadeEdges;
+            _settings.Save();
+            _trimEnabled = range.IsTrimmed || _montage.Length > 0;
+            _trimStartSec = range.Start;
+            _trimEndSec = range.End >= range.Duration ? 0 : range.End;
+            _errorMessage = string.Empty;
+            SetStatus(L10n.StatusReplayLoaded(Path.GetFileName(_selectedReplay.FilePath)));
         }
+        ExitPreview();
     }
 
     public void RenderFrame(double dt, Action<float> updateImGui, Action renderImGui)
@@ -721,30 +725,6 @@ public sealed class LauncherApp : IDisposable
         renderImGui();
     }
 
-    private void DrawPreviewControlsOverlay()
-    {
-        ImGui.SetNextWindowPos(UiTheme.S(16f, 16f), ImGuiCond.Always);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, UiTheme.S(10f));
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, UiTheme.S(12f, 8f));
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, UiTheme.Hex(0x11141E, 0.78f));
-        ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.BorderSubtle);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1f);
-
-        ImGui.Begin("##PreviewBar", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings);
-        float backButtonWidth = ImGui.CalcTextSize(L10n.PreviewBackToMenu).X + ImGui.GetStyle().FramePadding.X * 2f + UiTheme.S(12f);
-        if (UiTheme.SecondaryButton(L10n.PreviewBackToMenu, new Vector2(backButtonWidth, UiTheme.S(38f))))
-            ExitPreview();
-        ImGui.SameLine();
-        if (_previewPlayer != null && UiTheme.SecondaryButton(_previewPlayer.IsPlaying ? L10n.PreviewPause : L10n.PreviewPlay, Vector2.Zero))
-            _previewPlayer.TogglePause();
-        ImGui.SameLine();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(UiTheme.TextSecondary, L10n.PreviewHint);
-        ImGui.End();
-
-        ImGui.PopStyleColor(2);
-        ImGui.PopStyleVar(3);
-    }
 
     private void OpenPreviewWindow()
     {
@@ -759,11 +739,11 @@ public sealed class LauncherApp : IDisposable
             ?? new System.Drawing.Rectangle(0, 0, 1600, 900);
         float dpi = UiTheme.Scale <= 0f ? 1f : UiTheme.Scale;
         int previewWidth = (int)MathF.Round(1280f * dpi);
-        int previewHeight = (int)MathF.Round(720f * dpi);
+        int previewHeight = (int)MathF.Round(872f * dpi);
         int maxWidth = Math.Max(640, workArea.Width - (int)UiTheme.S(64f));
         int maxHeight = Math.Max(360, workArea.Height - (int)UiTheme.S(96f));
         float fit = MathF.Min(1f, MathF.Min(maxWidth / (float)previewWidth, maxHeight / (float)previewHeight));
-        previewWidth = Math.Max(640, (int)MathF.Round(previewWidth * fit));
+        previewWidth = Math.Min(maxWidth, Math.Max(820, (int)MathF.Round(previewWidth * fit)));
         previewHeight = Math.Max(360, (int)MathF.Round(previewHeight * fit));
 
         var options = WindowOptions.Default with
@@ -831,7 +811,7 @@ public sealed class LauncherApp : IDisposable
                 session.Difficulty,
                 session.Simulation,
                 _previewSkinRes,
-                _settings,
+                session.Settings,
                 session.Audio.StartBeatmapMs,
                 session.Audio.EndBeatmapMs);
 
@@ -843,8 +823,6 @@ public sealed class LauncherApp : IDisposable
 
             foreach (var kb in _previewInput.Keyboards)
                 kb.KeyDown += OnKeyDown;
-            foreach (var mouse in _previewInput.Mice)
-                mouse.MouseDown += OnMouseDown;
         }
         catch
         {
@@ -870,49 +848,56 @@ public sealed class LauncherApp : IDisposable
             return;
         }
 
-        if (_isScrubbingPreview && _activeSession != null && _previewPlayer != null &&
-            _previewInput != null && _previewInput.Mice.Count > 0)
+        var editor = _clipEditor;
+        var session = _activeSession;
+        var gl = _previewGl;
+        if (editor == null || session == null || gl == null || _previewCloseRequested)
         {
-            var mouse = _previewInput.Mice[0];
-            if (mouse.IsButtonPressed(MouseButton.Left))
-            {
-                float winW = Math.Max(1f, window.Size.X);
-                double frac = Math.Clamp(mouse.Position.X / winW, 0.0, 1.0);
-                double targetMs = _activeSession.Audio.StartBeatmapMs +
-                                  frac * (_activeSession.Audio.EndBeatmapMs - _activeSession.Audio.StartBeatmapMs);
-                _previewPlayer.SeekBeatmapMs(targetMs);
-            }
-            else
-            {
-                _isScrubbingPreview = false;
-                if (_wasPlayingBeforeScrub)
-                    _previewPlayer.Play();
-            }
-        }
-
-        if (_previewPlayer != null)
-        {
-            int width = Math.Max(1, window.FramebufferSize.X);
-            int height = Math.Max(1, window.FramebufferSize.Y);
-            double timeMs = _previewPlayer.CurrentBeatmapMs;
-            scene.Draw(timeMs, 0, width, height);
+            _window.GLContext?.MakeCurrent();
+            return;
         }
 
         imgui.MakeCurrent();
         imgui.Update((float)dt);
-        DrawPreviewControlsOverlay();
+        double now = editor.Tick();
+        var side = _studio!.Draw(ImGui.GetIO().DisplaySize);
+        var action = editor.Draw(now);
+
+        // Render into a separate target so the controls never cover the exported composition.
+        int width = window.FramebufferSize.X;
+        int height = window.FramebufferSize.Y;
+        var display = ImGui.GetIO().DisplaySize;
+        int panel = (int)Math.Round(ClipEditor.PanelHeight(display) * height / Math.Max(1f, display.Y));
+        int header = (int)Math.Round(StudioPanel.Header * height / Math.Max(1, display.Y));
+        int available = Math.Max(1, height - panel - header);
+        int canvasWidth = Math.Max(1, width - (int)Math.Round(side * width / Math.Max(1, display.X)));
+        double fit = Math.Min(canvasWidth / (double)session.VideoWidth, available / (double)session.VideoHeight);
+        int w = Math.Max(1, (int)Math.Round(session.VideoWidth * fit));
+        int h = Math.Max(1, (int)Math.Round(session.VideoHeight * fit));
+        if (_previewTarget == null || _previewTarget.Width != w || _previewTarget.Height != h)
+        {
+            _previewTarget?.Dispose();
+            _previewTarget = new GlFramebuffer(gl, w, h);
+        }
+        scene.Draw(session.Audio.BeatmapTimeFromRealSeconds(now), _previewTarget.Fbo, w, h);
+        gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
+        gl.Disable(EnableCap.ScissorTest);
+        gl.Viewport(0, 0, (uint)width, (uint)height);
+        gl.ClearColor(0.035f, 0.045f, 0.07f, 1f);
+        gl.Clear(ClearBufferMask.ColorBufferBit);
+        int x = (canvasWidth - w) / 2, y = panel + (available - h) / 2;
+        gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _previewTarget.Fbo);
+        gl.BlitFramebuffer(0, 0, w, h, x, y, x + w, y + h, ClearBufferMask.ColorBufferBit, BlitFramebufferFilter.Nearest);
+        gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, 0);
+        var units = display / new Vector2(width, height);
+        _studio.Overlay(new Vector2(x, height - y - h) * units, new Vector2(w, h) * units, new(w, h));
         imgui.Render();
         _window.GLContext?.MakeCurrent();
+        if (action == EditorAction.Apply) ApplyPreviewClip();
+        else if (action == EditorAction.Cancel) ExitPreview();
     }
 
-    private void OnPreviewWindowClosing()
-    {
-        _isScrubbingPreview = false;
-        _previewPlayer?.Dispose();
-        _previewPlayer = null;
-        _previewCloseRequested = true;
-        _mode = AppMode.Launcher;
-    }
+    private void OnPreviewWindowClosing() => ExitPreview();
 
     public void ProcessPreviewWindow()
     {
@@ -938,11 +923,14 @@ public sealed class LauncherApp : IDisposable
 
         _previewWindow = null;
         _previewCloseRequested = false;
-        _isScrubbingPreview = false;
+        _studio = null;
+        _clipEditor = null;
         _previewPlayer?.Dispose();
         _previewPlayer = null;
 
         try { window.GLContext?.MakeCurrent(); } catch { }
+        _previewTarget?.Dispose();
+        _previewTarget = null;
 
         _previewImgui?.Dispose();
         _previewImgui = null;
@@ -1236,6 +1224,23 @@ public sealed class LauncherApp : IDisposable
             SwitchLanguage("ru");
     }
 
+    private bool CanPrepare => _selectedReplay != null && _selectedBeatmapExists && !_selectionLoading &&
+        !_findingHighlight && _mode == AppMode.Launcher;
+
+    private bool ValidTrim => !_trimEnabled || (double.IsFinite(_trimStartSec) && double.IsFinite(_trimEndSec)
+        && (_trimEndSec == 0 || _trimEndSec > _trimStartSec));
+
+    private string ClipDescription()
+    {
+        if (_montage.Length > 0)
+        {
+            var cuts = ShortsFinder.Merge(_montage);
+            return $"Shorts   {cuts.Length}   /   {ClipTimeline.FormatTime(cuts.Sum(c => c.Duration))}";
+        }
+        string end = _trimEndSec > 0 ? ClipTimeline.FormatTime(_trimEndSec) : L10n.ClipToEnd;
+        return $"{L10n.ClipRange}   {ClipTimeline.FormatTime(_trimStartSec)}  -  {end}";
+    }
+
     private void DrawFooter()
     {
         float availW = ImGui.GetContentRegionAvail().X;
@@ -1258,21 +1263,26 @@ public sealed class LauncherApp : IDisposable
             ImGui.TextColored(UiTheme.AccentCyan, _prepareStatus);
         else if (!string.IsNullOrEmpty(_errorMessage))
             ImGui.TextColored(UiTheme.AccentRed, _errorMessage);
+        else if (!ValidTrim)
+            ImGui.TextColored(UiTheme.AccentRed, L10n.ClipInvalid);
+        else if (_trimEnabled)
+            ImGui.TextColored(UiTheme.AccentPink, ClipDescription());
         else
             ImGui.TextColored(UiTheme.TextSecondary, _statusMessage);
         ImGui.EndChild();
 
         ImGui.SameLine();
-        bool canRun = _selectedReplay != null && _selectedBeatmapExists && _mode == AppMode.Launcher;
-        ImGui.BeginDisabled(!canRun);
+        ImGui.BeginDisabled(!CanPrepare);
         if (UiTheme.SecondaryButton($"{L10n.BtnPreview}##FooterPreview", new Vector2(prevBtnW, btnH)))
             StartSessionAsync(export: false);
         ImGui.SameLine();
+        ImGui.BeginDisabled(!ValidTrim);
         if (UiTheme.Button($"{L10n.BtnAddToQueue}##FooterQueue", new Vector2(queueBtnW, btnH)))
             AddCurrentReplayToQueue();
         ImGui.SameLine();
         if (UiTheme.PrimaryButton($"{L10n.BtnRenderMp4}##FooterRender", new Vector2(renderBtnW, btnH)))
             StartSessionAsync(export: true);
+        ImGui.EndDisabled();
         ImGui.EndDisabled();
     }
 
@@ -1856,7 +1866,7 @@ public sealed class LauncherApp : IDisposable
         // Middle 2-column row: Left = Codec & Motion Blur, Right = Batch Queue
         float colGap = UiTheme.S(12f);
         float leftCardW = MathF.Floor((ImGui.GetContentRegionAvail().X - colGap) * 0.52f);
-        float midCardH = UiTheme.S(202f);
+        float midCardH = UiTheme.S(268f);
 
         UiTheme.BeginCard("##CodecCard", new Vector2(leftCardW, midCardH), padding: 14f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, UiTheme.S(8f, 6f));
@@ -1876,6 +1886,20 @@ public sealed class LauncherApp : IDisposable
             }
             ImGui.EndCombo();
         }
+
+        bool fade = _settings.FadeEdges;
+        if (ImGui.Checkbox(L10n.IsRussian ? "Затухание видео и звука · 3 с" : "Fade video and audio · 3 s", ref fade))
+        {
+            _settings.FadeEdges = fade;
+            _settings.Save();
+        }
+        ImGui.BeginDisabled(_settings.Codec is not (VideoCodecType.AutoNvenc or VideoCodecType.H264Nvenc or VideoCodecType.HevcNvenc or VideoCodecType.Av1Nvenc));
+        int preset = _settings.NvencPreset;
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.SliderInt("##NVENC", ref preset, 1, 7, "NVENC   P%d")) _settings.NvencPreset = preset;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L10n.IsRussian ? "P1 быстрее · P7 выше качество" : "P1 faster · P7 higher quality");
+        if (ImGui.IsItemDeactivatedAfterEdit()) _settings.Save();
+        ImGui.EndDisabled();
 
         int cq = _settings.Quality;
         ImGui.TextColored(UiTheme.TextSecondary, $"{L10n.SliderQuality}: {cq}");
@@ -1912,8 +1936,7 @@ public sealed class LauncherApp : IDisposable
         ImGui.TextColored(UiTheme.TextSecondary, L10n.QueueTitle(_renderQueue.Count));
         ImGui.SameLine(MathF.Max(UiTheme.S(120f), ImGui.GetWindowWidth() - qRightBtnsW - UiTheme.S(14f)));
 
-        bool canAddQueue = _selectedReplay != null && _selectedBeatmapExists && _mode == AppMode.Launcher;
-        ImGui.BeginDisabled(!canAddQueue);
+        ImGui.BeginDisabled(!CanPrepare || !ValidTrim);
         if (UiTheme.SecondaryButton($"{L10n.BtnAddToQueue}##AddQ", UiTheme.S(106f, 26f)))
             AddCurrentReplayToQueue();
         ImGui.EndDisabled();
@@ -2007,31 +2030,38 @@ public sealed class LauncherApp : IDisposable
         ImGui.SetNextItemWidth(MathF.Max(UiTheme.S(260f), ImGui.GetContentRegionAvail().X));
         ImGui.InputText("##OutFile", ref _outputFileName, 256);
 
-        float trimBoxW = UiTheme.S(62f);
-        ImGui.Checkbox($"{L10n.LabelTrim}##TrimChk", ref _trimEnabled);
-        ImGui.BeginDisabled(!_trimEnabled);
+        ImGui.BeginDisabled(_mode != AppMode.Launcher || _findingHighlight);
+        float trimBoxW = UiTheme.S(102f);
+        if (ImGui.Checkbox($"{L10n.LabelTrim}##TrimChk", ref _trimEnabled)) _montage = [];
+        ImGui.BeginDisabled(!_trimEnabled || _montage.Length > 0);
         ImGui.SameLine(0f, UiTheme.S(14f));
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrimFrom);
         ImGui.SameLine(0f, UiTheme.S(6f));
         ImGui.SetNextItemWidth(trimBoxW);
-        if (ImGui.InputInt("##TrimStart", ref _trimStartSec, 0, 0))
+        if (ImGui.InputDouble("##TrimStart", ref _trimStartSec, 0, 0, "%.3f"))
             _trimStartSec = Math.Max(0, _trimStartSec);
         ImGui.SameLine(0f, UiTheme.S(14f));
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(UiTheme.TextSecondary, L10n.LabelTrimTo);
         ImGui.SameLine(0f, UiTheme.S(6f));
         ImGui.SetNextItemWidth(trimBoxW);
-        if (ImGui.InputInt("##TrimEnd", ref _trimEndSec, 0, 0))
+        if (ImGui.InputDouble("##TrimEnd", ref _trimEndSec, 0, 0, "%.3f"))
             _trimEndSec = Math.Max(0, _trimEndSec);
         ImGui.EndDisabled();
 
-        bool canFindBest = _selectedReplay != null && _selectedBeatmapExists && !_findingHighlight && _mode == AppMode.Launcher;
+        ImGui.BeginDisabled(!CanPrepare);
         float bestBtnW = MathF.Max(UiTheme.S(136f), ImGui.CalcTextSize(L10n.BtnBestMoment).X + UiTheme.S(28f));
-        ImGui.SameLine(MathF.Max(UiTheme.S(140f), ImGui.GetWindowWidth() - bestBtnW - UiTheme.S(14f)));
-        ImGui.BeginDisabled(!canFindBest);
+        float editBtnW = UiTheme.S(112f);
+        float buttonGroupW = bestBtnW + editBtnW + UiTheme.S(8f);
+        if (ImGui.GetItemRectMax().X + buttonGroupW + UiTheme.S(16f) < ImGui.GetWindowPos().X + ImGui.GetWindowWidth())
+            ImGui.SameLine(ImGui.GetWindowWidth() - buttonGroupW - UiTheme.S(14f));
         if (UiTheme.SecondaryButton($"{L10n.BtnBestMoment}##BestMoment", new Vector2(bestBtnW, UiTheme.S(28f))))
             FindBestMomentAsync();
+        ImGui.SameLine();
+        if (UiTheme.PrimaryButton(L10n.ClipEditor, new Vector2(editBtnW, UiTheme.S(28f))))
+            StartSessionAsync(export: false);
+        ImGui.EndDisabled();
         ImGui.EndDisabled();
 
         if (_settings.RecentExports.Count > 0)
@@ -2322,50 +2352,49 @@ public sealed class LauncherApp : IDisposable
         }
     }
 
-    private void AddCurrentReplayToQueue()
+    private string GetOutputPath(bool queue)
     {
-        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplay.FilePath) || string.IsNullOrEmpty(_selectedReplayBeatmapPath))
-            return;
-
         string fileName = string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName;
         if (!fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) fileName += ".mp4";
         string baseOut = Path.Combine(_settings.OutputFolder, fileName);
+        return queue || _trimEnabled ? UniqueOutputPath(baseOut, _trimEnabled) : baseOut;
+    }
+
+    private string UniqueOutputPath(string baseOut, bool checkDisk)
+    {
         string uniqueOut = baseOut;
         int suffix = 2;
-        while (_renderQueue.Any(q => string.Equals(q.OutputPath, uniqueOut, StringComparison.OrdinalIgnoreCase)))
+        while ((checkDisk && File.Exists(uniqueOut)) ||
+               _renderQueue.Any(q => string.Equals(q.OutputPath, uniqueOut, StringComparison.OrdinalIgnoreCase)))
         {
             uniqueOut = Path.Combine(
                 Path.GetDirectoryName(baseOut) ?? _settings.OutputFolder,
                 $"{Path.GetFileNameWithoutExtension(baseOut)}_{suffix}{Path.GetExtension(baseOut)}");
             suffix++;
         }
+        return uniqueOut;
+    }
 
+    private void AddCurrentReplayToQueue()
+    {
+        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplay.FilePath) || string.IsNullOrEmpty(_selectedReplayBeatmapPath))
+            return;
+
+        string uniqueOut = GetOutputPath(queue: true);
         string blurSuffix = _settings.MotionBlurSamples > 1 ? $" · {_settings.MotionBlurSamples}x" : string.Empty;
         string label = $"{_selectedReplay.PlayerName} - {_selectedReplayTitle} ({_settings.VideoHeight}p{_settings.Fps}{blurSuffix})";
+        if (_trimEnabled) label = $"{ClipDescription()} · {label}";
         var (trimStartSec, trimMaxDurSec) = GetCurrentTrimRange();
         _renderQueue.Add(new RenderQueueItem(
             _selectedReplay.FilePath,
             _selectedReplayBeatmapPath,
-            label,
-            _settings.SelectedSkin,
-            _settings.VideoWidth,
-            _settings.VideoHeight,
-            _settings.Fps,
-            _settings.Codec,
-            _settings.Quality,
-            _settings.MotionBlurSamples,
-            uniqueOut,
-            trimStartSec,
-            trimMaxDurSec));
+            label, uniqueOut, trimStartSec, trimMaxDurSec, _settings.Snapshot(), _montage.ToArray()));
     }
 
     private (double startOffsetSec, double? maxDurationSec) GetCurrentTrimRange()
     {
         if (!_trimEnabled) return (0.0, null);
-        int start = Math.Max(0, _trimStartSec);
-        int end = Math.Max(0, _trimEndSec);
-        double? dur = end > start ? (end - start) : null;
-        return (start, dur);
+        return (_trimStartSec, _trimEndSec > _trimStartSec ? _trimEndSec - _trimStartSec : null);
     }
 
     private void FindBestMomentAsync()
@@ -2388,12 +2417,14 @@ public sealed class LauncherApp : IDisposable
             _uiActions.Enqueue(() =>
             {
                 _findingHighlight = false;
+                if (!ReferenceEquals(_selectedReplay, capturedReplay) || _selectedReplayBeatmapPath != capturedMapPath) return;
                 if (!t.IsCompletedSuccessfully)
                 {
                     _errorMessage = t.Exception?.GetBaseException().Message ?? L10n.UnknownError;
                     return;
                 }
 
+                _montage = [];
                 var win = t.Result;
                 if (win.IsFullReplay)
                 {
@@ -2443,54 +2474,88 @@ public sealed class LauncherApp : IDisposable
         _prepareStatus = $"{L10n.QueueItemProgress(_queueCurrentIndex, _queueTotalCount)} · {L10n.StatusPreparingSession}";
         _errorMessage = string.Empty;
 
-        string? skinDir = string.IsNullOrEmpty(item.SkinName) || string.IsNullOrEmpty(_settings.OsuPath)
-            ? null
-            : Path.Combine(_settings.OsuPath, "Skins", item.SkinName);
+        Prepare(item, null, true);
+    }
 
+    private void StartSessionAsync(bool export)
+    {
+        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplayBeatmapPath)) return;
+        _isRenderingQueue = false;
+        _activeQueueRun.Clear();
+        _mode = AppMode.Preparing;
+        _pendingActionIsExport = export;
+        _prepareStatus = L10n.StatusPreparingSession;
+        _errorMessage = string.Empty;
+        var (start, length) = ValidTrim ? GetCurrentTrimRange() : (0.0, (double?)null);
+        Prepare(new RenderQueueItem(_selectedReplay.FilePath, _selectedReplayBeatmapPath, "",
+            export ? GetOutputPath(false) : "", start, length, _settings.Snapshot(), _montage.ToArray()),
+            _selectedReplay, export);
+    }
+
+    private static string CacheKey(RenderQueueItem item, string? skinDir)
+    {
+        var cfg = item.Settings;
+        static string Stamp(string path) => $"{path}:{File.GetLastWriteTimeUtc(path).Ticks}";
+        static string Assets(string? dir) => Directory.Exists(dir)
+            ? string.Join("|", Directory.EnumerateFiles(dir).OrderBy(f => f).Select(Stamp)) : "";
+        return string.Join("|", Stamp(item.ReplayPath), Stamp(item.BeatmapPath), skinDir,
+            Assets(Path.GetDirectoryName(item.BeatmapPath)), Assets(skinDir),
+            cfg.UseBeatmapSkin, cfg.UseBeatmapHitsounds, cfg.MusicVolume, cfg.HitsoundVolume);
+    }
+
+    private void Prepare(RenderQueueItem item, Replay? selected, bool export)
+    {
+        var cached = _activeSession;
+        var cfg = item.Settings;
+        string? skinDir = string.IsNullOrEmpty(cfg.SelectedSkin) || string.IsNullOrEmpty(cfg.OsuPath)
+            ? null : Path.Combine(cfg.OsuPath, "Skins", cfg.SelectedSkin);
         Task.Run(() =>
         {
-            var replay = ReplayParser.ParseFile(item.ReplayPath);
-            var map = BeatmapParser.ParseFile(item.BeatmapPath);
-            var diff = DifficultyMods.PrepareBeatmapForMods(map, replay.Mods);
-            var sim = HitSimulator.Simulate(map, replay, diff);
-            PpTimeline.PopulatePp(map, replay.Mods, sim);
-            var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
-            var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
-                _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds,
-                skinData.Config.LayeredHitSounds,
-                replayEndBeatmapMs: replay.Frames.Count > 0 ? replay.Frames[^1].Time : (double?)null);
+            string key = CacheKey(item, skinDir);
+            var reuse = cached?.CacheKey == key ? cached : null;
+            var replay = selected ?? reuse?.Replay ?? ReplayParser.ParseFile(item.ReplayPath);
+            var map = reuse?.Map ?? BeatmapParser.ParseFile(item.BeatmapPath);
+            var diff = reuse?.Difficulty ?? DifficultyMods.PrepareBeatmapForMods(map, replay.Mods);
+            var sim = reuse?.Simulation ?? HitSimulator.Simulate(map, replay, diff);
+            if (reuse == null) PpTimeline.PopulatePp(map, replay.Mods, sim);
+            var skinData = reuse?.SkinData ?? SkinLoader.LoadSkin(skinDir, map.DirectoryPath, cfg.UseBeatmapSkin);
+            var audio = reuse?.Audio ?? AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
+                cfg.MusicVolume, cfg.HitsoundVolume, cfg.UseBeatmapHitsounds, skinData.Config.LayeredHitSounds,
+                replayEndBeatmapMs: replay.Frames.Count > 0 ? replay.Frames[^1].Time : null);
 
-            string resolvedCodec = VideoExporter.ResolveCodec(item.Codec);
-            string wavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
-            try
+            string? wavPath = null;
+            string? resolvedCodec = null;
+            EditTimeline? edit = null;
+            if (export)
             {
-                audio.WriteWav(wavPath);
-            }
-            catch
-            {
-                try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
-                throw;
+                double length = audio.DurationRealMs / 1000;
+                double available = length - item.StartOffsetRealSec;
+                if (cfg.FadeEdges || item.Cuts.Length > 0)
+                    edit = new EditTimeline(length, item.Cuts.Length > 0 ? ShortsFinder.Merge(item.Cuts) :
+                        [new Cut(item.StartOffsetRealSec, Math.Min(item.MaxDurationRealSec ?? available, available))], cfg.FadeEdges);
+                resolvedCodec = VideoExporter.ResolveCodec(cfg.Codec);
+                wavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
+                try
+                {
+                    if (edit != null) audio.WriteWav(wavPath, 0, edit.Duration, edit);
+                    else audio.WriteWav(wavPath, item.StartOffsetRealSec, item.MaxDurationRealSec);
+                }
+                catch
+                {
+                    try { File.Delete(wavPath); } catch { }
+                    throw;
+                }
             }
 
             return new PreparedSession
             {
-                Map = map,
-                Replay = replay,
-                Difficulty = diff,
-                Simulation = sim,
-                SkinData = skinData,
-                Audio = audio,
-                TempWavPath = wavPath,
-                ResolvedCodec = resolvedCodec,
-                VideoWidth = item.Width,
-                VideoHeight = item.Height,
-                Fps = item.Fps,
-                Codec = item.Codec,
-                Quality = item.Quality,
-                MotionBlurSamples = item.MotionBlurSamples,
-                OutputPath = item.OutputPath,
-                StartOffsetRealSec = item.StartOffsetRealSec,
-                MaxDurationRealSec = item.MaxDurationRealSec
+                Map = map, Replay = replay, Difficulty = diff, Simulation = sim, SkinData = skinData,
+                Audio = audio, TempWavPath = wavPath, ResolvedCodec = resolvedCodec,
+                VideoWidth = cfg.VideoWidth, VideoHeight = cfg.VideoHeight, Fps = cfg.Fps,
+                Codec = cfg.Codec, Quality = cfg.Quality, MotionBlurSamples = cfg.MotionBlurSamples,
+                OutputPath = item.OutputPath, StartOffsetRealSec = item.StartOffsetRealSec,
+                MaxDurationRealSec = item.MaxDurationRealSec, Settings = cfg,
+                Edit = edit, Cuts = item.Cuts, CacheKey = key
             };
         }).ContinueWith(t =>
         {
@@ -2505,100 +2570,6 @@ public sealed class LauncherApp : IDisposable
                 {
                     _isRenderingQueue = false;
                     _activeQueueRun.Clear();
-                    _errorMessage = err;
-                    _mode = AppMode.Launcher;
-                });
-            }
-        });
-    }
-
-    private void StartSessionAsync(bool export)
-    {
-        if (_selectedReplay == null || string.IsNullOrEmpty(_selectedReplayBeatmapPath)) return;
-        _isRenderingQueue = false;
-        _activeQueueRun.Clear();
-        _mode = AppMode.Preparing;
-        _pendingActionIsExport = export;
-        _prepareStatus = L10n.StatusPreparingSession;
-        _errorMessage = string.Empty;
-
-        var replay = _selectedReplay;
-        var mapPath = _selectedReplayBeatmapPath;
-        var skinDir = string.IsNullOrEmpty(_settings.SelectedSkin) || string.IsNullOrEmpty(_settings.OsuPath)
-            ? null
-            : Path.Combine(_settings.OsuPath, "Skins", _settings.SelectedSkin);
-
-        var codecChoice = _settings.Codec;
-        int outW = _settings.VideoWidth;
-        int outH = _settings.VideoHeight;
-        int outFps = _settings.Fps;
-        int outQ = _settings.Quality;
-        int outBlur = _settings.MotionBlurSamples;
-        string fileName = string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName;
-        if (!fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) fileName += ".mp4";
-        string outPath = Path.Combine(_settings.OutputFolder, fileName);
-        var (trimStartSec, trimMaxDurSec) = export ? GetCurrentTrimRange() : (0.0, (double?)null);
-
-        Task.Run(() =>
-        {
-            var map = BeatmapParser.ParseFile(mapPath);
-            var diff = DifficultyMods.PrepareBeatmapForMods(map, replay.Mods);
-            var sim = HitSimulator.Simulate(map, replay, diff);
-            PpTimeline.PopulatePp(map, replay.Mods, sim);
-            var skinData = SkinLoader.LoadSkin(skinDir, map.DirectoryPath, _settings.UseBeatmapSkin);
-            var audio = AudioMixer.Mix(map, sim, replay.Mods, diff.PreemptMs, skinDir,
-                _settings.MusicVolume, _settings.HitsoundVolume, _settings.UseBeatmapHitsounds,
-                skinData.Config.LayeredHitSounds,
-                replayEndBeatmapMs: replay.Frames.Count > 0 ? replay.Frames[^1].Time : (double?)null);
-
-            string? wavPath = null;
-            string? resolvedCodec = null;
-            if (export)
-            {
-                resolvedCodec = VideoExporter.ResolveCodec(codecChoice);
-                wavPath = Path.Combine(Path.GetTempPath(), $"osurender_{Guid.NewGuid():N}.wav");
-                try
-                {
-                    audio.WriteWav(wavPath);
-                }
-                catch
-                {
-                    try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
-                    throw;
-                }
-            }
-
-            return new PreparedSession
-            {
-                Map = map,
-                Replay = replay,
-                Difficulty = diff,
-                Simulation = sim,
-                SkinData = skinData,
-                Audio = audio,
-                TempWavPath = wavPath,
-                ResolvedCodec = resolvedCodec,
-                VideoWidth = outW,
-                VideoHeight = outH,
-                Fps = outFps,
-                Codec = codecChoice,
-                Quality = outQ,
-                MotionBlurSamples = outBlur,
-                OutputPath = outPath,
-                StartOffsetRealSec = trimStartSec,
-                MaxDurationRealSec = trimMaxDurSec
-            };
-        }).ContinueWith(t =>
-        {
-            if (t.IsCompletedSuccessfully)
-            {
-                lock (_sync) _pendingPrepared = t.Result;
-            }
-            else
-            {
-                string err = t.Exception?.GetBaseException().Message ?? L10n.ErrSessionPrepare;
-                _uiActions.Enqueue(() =>
-                {
                     _errorMessage = err;
                     _mode = AppMode.Launcher;
                 });
@@ -2667,13 +2638,16 @@ public sealed class LauncherApp : IDisposable
                 session.Difficulty,
                 session.Simulation,
                 _activeSkinRes,
-                _settings,
+                session.Settings,
                 session.Audio.StartBeatmapMs,
                 session.Audio.EndBeatmapMs);
 
             string outPath = !string.IsNullOrEmpty(session.OutputPath)
                 ? session.OutputPath
                 : Path.Combine(_settings.OutputFolder, string.IsNullOrWhiteSpace(_outputFileName) ? "render.mp4" : _outputFileName);
+            // A saved queue may be run again after an earlier clip has been written.
+            if ((session.Cuts.Length > 0 || session.StartOffsetRealSec > 0 || session.MaxDurationRealSec.HasValue) && File.Exists(outPath))
+                outPath = UniqueOutputPath(outPath, checkDisk: true);
             _lastExportedFile = outPath;
             try
             {
@@ -2688,7 +2662,9 @@ public sealed class LauncherApp : IDisposable
                     maxDurationRealSec: session.MaxDurationRealSec,
                     startOffsetRealSec: session.StartOffsetRealSec,
                     preWrittenWavPath: session.TempWavPath,
+                    preWrittenWavIsTrimmed: true,
                     preResolvedCodec: session.ResolvedCodec,
+                    edit: session.Edit, nvencPreset: session.Settings.NvencPreset,
                     motionBlurSamples: session.MotionBlurSamples > 0 ? session.MotionBlurSamples : _settings.MotionBlurSamples);
                 _recordedExportSuccess = false;
                 _window.VSync = false;
@@ -2712,15 +2688,23 @@ public sealed class LauncherApp : IDisposable
         {
             _previewPlayer?.Dispose();
             _previewPlayer = new PreviewPlayer(session.Audio);
-            _previewPlayer.Play();
+            var range = new ClipTimeline(session.Audio.DurationRealMs / 1000, session.Fps,
+                session.StartOffsetRealSec, session.MaxDurationRealSec);
+            double lastFrame = session.Replay.Frames.Count == 0 ? double.PositiveInfinity : session.Replay.Frames[^1].Time;
+            _clipEditor = new ClipEditor(_previewPlayer, range,
+                ClipTimeline.BuildGraph(session.Audio, session.Map, session.Simulation, lastFrame));
+            _clipEditor.Selected.AddRange(session.Cuts);
+            _studio = new StudioPanel(session.Settings, _clipEditor, session.Map, session.Replay, session.Simulation, session.Audio, lastFrame);
             _mode = AppMode.Preview;
             OpenPreviewWindow();
+            _previewPlayer.Play();
         }
     }
 
     private void ExitPreview()
     {
-        _isScrubbingPreview = false;
+        _studio = null;
+        _clipEditor = null;
         _previewPlayer?.Dispose();
         _previewPlayer = null;
         _previewCloseRequested = true;

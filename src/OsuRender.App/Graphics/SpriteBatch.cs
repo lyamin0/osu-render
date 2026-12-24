@@ -1,3 +1,4 @@
+using OsuRender.Core.Settings;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Silk.NET.OpenGL;
@@ -28,8 +29,10 @@ public sealed class SpriteBatch : IDisposable
     public GlTexture WhiteTexture { get; }
 
     private int _quadCount;
-    private uint _currentTexture;
-    private bool _currentAdditive;
+    // Keep painter's order, but upload vertices once per pass instead of once per texture.
+    private readonly record struct DrawRun(uint Texture, bool Additive, int FirstQuad);
+    private readonly DrawRun[] _runs = new DrawRun[MaxQuads];
+    private int _runCount;
     private Matrix4x4 _projection = Matrix4x4.Identity;
 
     private const string VertexSrc = """
@@ -105,19 +108,80 @@ public sealed class SpriteBatch : IDisposable
     {
         _projection = projection;
         _quadCount = 0;
-        _currentTexture = 0;
-        _currentAdditive = false;
+        _runCount = 0;
+    }
+
+    private void StartQuad(uint texture, bool additive)
+    {
+        if (_quadCount == MaxQuads) Flush();
+        if (_runCount == 0 || _runs[_runCount - 1].Texture != texture || _runs[_runCount - 1].Additive != additive)
+            _runs[_runCount++] = new DrawRun(texture, additive, _quadCount);
+    }
+
+    internal HudStyle? Style { get; private set; }
+    private Vector2 _screen, _pivot;
+    private Dictionary<string, Vector4>? _bounds;
+    private string _element = "";
+
+    internal readonly struct HudScope(SpriteBatch batch) : IDisposable
+    {
+        public void Dispose()
+        {
+            batch.Style = null;
+            batch._bounds = null;
+        }
+    }
+
+    internal HudScope Element(HudLayout hud, string name, int w, int h)
+    {
+        _element = name;
+        _bounds = hud.Bounds;
+        Style = hud.For(h > w).GetValueOrDefault(name);
+        _screen = new(w, h);
+        _pivot = _screen * (h > w ? name switch
+        {
+            "Combo" => new Vector2(.8f, .22f),
+            "Accuracy" => new Vector2(.5f, .22f),
+            "LivePp" => new Vector2(.2f, .22f),
+            "PlayerName" or "HpBar" => new Vector2(.5f, .13f),
+            _ => new Vector2(.5f, .8f)
+        } : name switch
+        {
+            "Score" or "Accuracy" or "Mods" => Vector2.UnitX,
+            "Combo" => Vector2.UnitY,
+            "HitError" or "StrainGraph" or "ProgressBar" => new Vector2(.5f, 1),
+            "KeyOverlay" => new Vector2(1, .5f),
+            _ => Vector2.Zero
+        });
+        return new(this);
+    }
+
+    private void Transform(ref Vector2 pos, ref Vector2 size, ref Vector4 color, bool centered)
+    {
+        if (Style is { } style)
+        {
+            if (style.Scale != 1) pos = _pivot + (pos - _pivot) * style.Scale;
+            pos += _screen * new Vector2(style.X, style.Y);
+            size *= style.Scale;
+            color *= new Vector4(style.R, style.G, style.B, style.Alpha);
+        }
+        if (_bounds == null) return;
+        var a = centered ? pos - size * .5f : pos;
+        var b = a + size;
+        if (_bounds.TryGetValue(_element, out var r))
+        {
+            a = Vector2.Min(a, new(r.X, r.Y));
+            b = Vector2.Max(b, new(r.Z, r.W));
+        }
+        _bounds[_element] = new(a.X, a.Y, b.X, b.Y);
     }
 
     public void Draw(GlTexture tex, Vector2 center, Vector2 size, Vector4 color, float rotationRad = 0f, bool additive = false, bool flipX = false, bool flipY = false)
     {
+        if (Style != null || _bounds != null) Transform(ref center, ref size, ref color, true);
         if (color.W <= 0.001f || size.X <= 0f || size.Y <= 0f) return;
 
-        if (_quadCount >= MaxQuads || (_quadCount > 0 && (_currentTexture != tex.Handle || _currentAdditive != additive)))
-            Flush();
-
-        _currentTexture = tex.Handle;
-        _currentAdditive = additive;
+        StartQuad(tex.Handle, additive);
 
         float hw = size.X * 0.5f;
         float hh = size.Y * 0.5f;
@@ -160,13 +224,10 @@ public sealed class SpriteBatch : IDisposable
 
     public void DrawSubRect(GlTexture tex, Vector2 topLeft, Vector2 size, Vector2 uv0, Vector2 uv1, Vector4 color, bool additive = false)
     {
+        if (Style != null || _bounds != null) Transform(ref topLeft, ref size, ref color, false);
         if (color.W <= 0.001f || size.X <= 0f || size.Y <= 0f) return;
 
-        if (_quadCount >= MaxQuads || (_quadCount > 0 && (_currentTexture != tex.Handle || _currentAdditive != additive)))
-            Flush();
-
-        _currentTexture = tex.Handle;
-        _currentAdditive = additive;
+        StartQuad(tex.Handle, additive);
 
         int v = _quadCount * 4;
         _vertices[v] = new Vertex { Pos = topLeft, Uv = new Vector2(uv0.X, uv0.Y), Color = color };
@@ -184,14 +245,12 @@ public sealed class SpriteBatch : IDisposable
 
         _gl.Disable(EnableCap.DepthTest);
         _gl.Enable(EnableCap.Blend);
-        _gl.BlendFunc(BlendingFactor.One, _currentAdditive ? BlendingFactor.One : BlendingFactor.OneMinusSrcAlpha);
 
         _shader.Use();
         _shader.SetMatrix4("uProj", _projection);
         _shader.SetInt("uTex", 0);
 
         _gl.ActiveTexture(TextureUnit.Texture0);
-        _gl.BindTexture(TextureTarget.Texture2D, _currentTexture);
 
         _gl.BindVertexArray(_vao);
         _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _vbo);
@@ -200,9 +259,19 @@ public sealed class SpriteBatch : IDisposable
             // Orphan VBO each flush to avoid GPU pipeline stalls on synchronized subdata writes
             _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(_quadCount * 4 * sizeof(Vertex)), pVerts, BufferUsageARB.StreamDraw);
         }
-        _gl.DrawElements(PrimitiveType.Triangles, (uint)(_quadCount * 6), DrawElementsType.UnsignedInt, null);
+        for (int i = 0; i < _runCount; i++)
+        {
+            var run = _runs[i];
+            int end = i + 1 == _runCount ? _quadCount : _runs[i + 1].FirstQuad;
+            if (i == 0 || run.Additive != _runs[i - 1].Additive)
+                _gl.BlendFunc(BlendingFactor.One, run.Additive ? BlendingFactor.One : BlendingFactor.OneMinusSrcAlpha);
+            _gl.BindTexture(TextureTarget.Texture2D, run.Texture);
+            _gl.DrawElements(PrimitiveType.Triangles, (uint)((end - run.FirstQuad) * 6),
+                DrawElementsType.UnsignedInt, (void*)(run.FirstQuad * 6 * sizeof(uint)));
+        }
         _gl.BindVertexArray(0);
 
+        _runCount = 0;
         _quadCount = 0;
     }
 

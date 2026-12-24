@@ -101,24 +101,31 @@ public sealed class HitSimulator
             prevAnyHeld = anyHeld;
         }
 
-        // Flush remaining objects after last frame
-        double finalTime = Math.Max(prevTime, objects[^1].EndTime + 1000.0);
-        SpawnStartedObjects(objects, nextPendingIndex, finalTime, judgedMain, diff, activeSliders, activeSpinners);
-        AdvancePendingExpirations(objects, judgedMain, judgedHead, ref nextPendingIndex, finalTime, diff, activeSliders, result);
-        UpdateActiveSliders(activeSliders, judgedMain, prevTime, finalTime, prevPos, prevPos, prevAnyHeld, false, diff, result);
-        UpdateActiveSpinners(activeSpinners, judgedMain, prevTime, finalTime, prevPos, false, spunOut, result);
-
-        // Finalize any remaining sliders/spinners cleanly
-        foreach (var sl in activeSliders)
+        // A failed replay has no input for the rest of the map. Do not invent judgements.
+        int recorded = replay.Count300 + replay.Count100 + replay.Count50 + replay.CountMiss;
+        result.EndedEarly = recorded < objects.Count && (prevTime < objects[^1].EndTime - 1500 ||
+            (recorded > 0 && prevTime < objects[^1].EndTime));
+        if (!result.EndedEarly)
         {
-            EmitEndIfNeeded(sl, diff, result);
-            FinalizeSlider(sl, judgedMain, diff, result);
-        }
-        activeSliders.Clear();
+            // Flush remaining objects after last frame
+            double finalTime = Math.Max(prevTime, objects[^1].EndTime + 1000.0);
+            SpawnStartedObjects(objects, nextPendingIndex, finalTime, judgedMain, diff, activeSliders, activeSpinners);
+            AdvancePendingExpirations(objects, judgedMain, judgedHead, ref nextPendingIndex, finalTime, diff, activeSliders, result);
+            UpdateActiveSliders(activeSliders, judgedMain, prevTime, finalTime, prevPos, prevPos, prevAnyHeld, false, diff, result);
+            UpdateActiveSpinners(activeSpinners, judgedMain, prevTime, finalTime, prevPos, false, spunOut, result);
 
-        foreach (var sp in activeSpinners)
-            FinalizeSpinner(sp, judgedMain, result);
-        activeSpinners.Clear();
+            // Finalize any remaining sliders/spinners cleanly
+            foreach (var sl in activeSliders)
+            {
+                EmitEndIfNeeded(sl, diff, result);
+                FinalizeSlider(sl, judgedMain, diff, result);
+            }
+            activeSliders.Clear();
+
+            foreach (var sp in activeSpinners)
+                FinalizeSpinner(sp, judgedMain, result);
+            activeSpinners.Clear();
+        }
 
         // Stable sort by (Time, KindPriority, SeqIndex)
         var sortedEvents = result.Events

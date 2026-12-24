@@ -70,6 +70,12 @@ public sealed class PreviewPlayer : IDisposable
             _anchorTimestampTicks = Stopwatch.GetTimestamp();
         }
 
+        private EditTimeline? _edit;
+        public void SetEdit(EditTimeline? edit)
+        {
+            lock (_lock) _edit = edit;
+        }
+
         public int Read(float[] buffer, int offset, int count)
         {
             lock (_lock)
@@ -77,7 +83,21 @@ public sealed class PreviewPlayer : IDisposable
                 int avail = (int)Math.Min(count, _audio.Samples.Length - _positionFloat);
                 if (avail > 0)
                 {
-                    Array.Copy(_audio.Samples, (int)_positionFloat, buffer, offset, avail);
+                    if (_edit == null)
+                        Array.Copy(_audio.Samples, (int)_positionFloat, buffer, offset, avail);
+                    else
+                    {
+                        for (int i = 0; i < avail; i += MixedAudio.Channels)
+                        {
+                            double t = (_positionFloat + i) / (double)(MixedAudio.SampleRate * MixedAudio.Channels);
+                            var (source, gain) = _edit.At(t, 1d / MixedAudio.SampleRate);
+                            int pos = Math.Clamp((int)Math.Round(source * MixedAudio.SampleRate), 0,
+                                _audio.Samples.Length / MixedAudio.Channels - 1) * MixedAudio.Channels;
+                            if (t >= _edit.Duration) gain = 0;
+                            buffer[offset + i] = _audio.Samples[pos] * gain;
+                            if (i + 1 < avail) buffer[offset + i + 1] = _audio.Samples[pos + 1] * gain;
+                        }
+                    }
                     if (_fadeInRemaining > 0)
                     {
                         int framesToFade = Math.Min(avail / MixedAudio.Channels, _fadeInRemaining);
@@ -178,7 +198,9 @@ public sealed class PreviewPlayer : IDisposable
         return realSec;
     }
 
-    public double CurrentBeatmapMs
+    public double CurrentBeatmapMs => _audio.BeatmapTimeFromRealSeconds(CurrentRealSeconds);
+
+    public double CurrentRealSeconds
     {
         get
         {
@@ -190,7 +212,7 @@ public sealed class PreviewPlayer : IDisposable
                 _playWatch.Stop();
                 try { _output?.Pause(); } catch { }
             }
-            return _audio.BeatmapTimeFromRealSeconds(realSec);
+            return realSec;
         }
     }
 
@@ -217,15 +239,19 @@ public sealed class PreviewPlayer : IDisposable
         _playWatch.Stop();
     }
 
+    internal void SetEdit(EditTimeline? edit) => _provider.SetEdit(edit);
+
     public void TogglePause()
     {
         if (_isPlaying) Pause();
         else Play();
     }
 
-    public void SeekBeatmapMs(double beatmapMs)
+    public void SeekBeatmapMs(double beatmapMs) => SeekSeconds(_audio.RealSecondsFromBeatmapTime(beatmapMs));
+
+    public void SeekSeconds(double seconds)
     {
-        double realSec = Math.Clamp(_audio.RealSecondsFromBeatmapTime(beatmapMs), 0.0, _durationSec);
+        double realSec = Math.Clamp(seconds, 0.0, _durationSec);
         _pausedRealSec = realSec;
         _playStartRealSec = realSec;
         _lastPlayingRealSec = realSec;

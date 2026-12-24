@@ -122,6 +122,7 @@ public sealed class HudRenderer
         int height,
         GlTexture? bgTexture = null)
     {
+        settings.Hud.Bounds?.Clear();
         if (!settings.ShowHud) return;
 
         bool isPortrait = height > width;
@@ -166,7 +167,7 @@ public sealed class HudRenderer
 
         // Results Screen visibility + smooth fade-out of gameplay HUD underneath (only if replay completed the map)
         double mapEnd = map.HitObjects.Count > 0 ? map.HitObjects[^1].EndTime : 0;
-        bool reachedMapEnd = replay.Frames.Count == 0 || replay.Frames[^1].Time >= mapEnd - 1500.0;
+        bool reachedMapEnd = !sim.EndedEarly;
         float resultsAlpha = reachedMapEnd && beatmapTimeMs > mapEnd + 1600.0
             ? (float)Math.Clamp((beatmapTimeMs - (mapEnd + 1600.0)) / 500.0, 0.0, 1.0)
             : 0f;
@@ -188,27 +189,36 @@ public sealed class HudRenderer
             // 1. Top-right: Score, Accuracy, Mods
             if (settings.ShowScore)
             {
+                using var element = batch.Element(settings.Hud, "Score", width, height);
                 long shownScore = (long)Math.Round(_displayedScore);
                 string scoreStr = shownScore.ToString("D8", CultureInfo.InvariantCulture);
                 float scoreScale = (isPortrait ? 0.78f : 0.96f) * osuScale;
                 float scoreX = width - (isPortrait ? 20f * uiScale : 14f * osuScale);
                 float scoreY = isPortrait ? 72f * uiScale : 24f * osuScale;
-                skin.DrawScoreString(batch, skin.Data.Config.ScorePrefix, skin.Data.Config.ScoreOverlap,
-                    scoreStr, new Vector2(scoreX, scoreY), scoreScale, hudWhite, alignRight: true);
+                if (batch.Style is { Font: > 0 })
+                    text.DrawNumericString(batch, scoreStr, new Vector2(scoreX, scoreY), 40 * scoreScale, hudWhite, rightAlign: true, bold: true);
+                else
+                    skin.DrawScoreString(batch, skin.Data.Config.ScorePrefix, skin.Data.Config.ScoreOverlap,
+                        scoreStr, new Vector2(scoreX, scoreY), scoreScale, hudWhite, alignRight: true);
             }
 
             if (settings.ShowAccuracy)
             {
+                using var element = batch.Element(settings.Hud, "Accuracy", width, height);
                 string accStr = string.Create(CultureInfo.InvariantCulture, $"{state.Accuracy:0.00}%");
                 float accScale = (isPortrait ? 0.66f : 0.76f) * osuScale;
                 float accX = width - (isPortrait ? 20f * uiScale : 14f * osuScale);
                 float accY = isPortrait ? 114f * uiScale : 62f * osuScale;
-                skin.DrawScoreString(batch, skin.Data.Config.ScorePrefix, skin.Data.Config.ScoreOverlap,
-                    accStr, new Vector2(accX, accY), accScale, hudWhite, alignRight: true);
+                if (batch.Style is { Font: > 0 })
+                    text.DrawNumericString(batch, accStr, new Vector2(accX, accY), 40 * accScale, hudWhite, rightAlign: true, bold: true);
+                else
+                    skin.DrawScoreString(batch, skin.Data.Config.ScorePrefix, skin.Data.Config.ScoreOverlap,
+                        accStr, new Vector2(accX, accY), accScale, hudWhite, alignRight: true);
             }
 
             if (settings.ShowMods)
             {
+                using var element = batch.Element(settings.Hud, "Mods", width, height);
                 var modIcons = replay.Mods.ToModIcons();
                 float mx = width - (isPortrait ? 24f * uiScale : 26f * osuScale);
                 float my = isPortrait ? 158f * uiScale : 108f * osuScale;
@@ -238,6 +248,7 @@ public sealed class HudRenderer
             double shownHp = Math.Clamp(_displayedHp, 0.0, 1.0);
             if (settings.ShowHpBar)
             {
+                using var element = batch.Element(settings.Hud, "HpBar", width, height);
                 var sbBg = isPortrait ? null : skin.Get("scorebar-bg");
                 var sbCol = isPortrait ? null : (skin.GetAnimated("scorebar-colour", beatmapTimeMs, loop: true) ?? skin.Get("scorebar-colour"));
                 if (sbBg != null && sbCol != null && (sbBg.Width > 4 || sbBg.Height > 4) && (sbCol.Width > 4 || sbCol.Height > 4))
@@ -292,6 +303,7 @@ public sealed class HudRenderer
 
             if (settings.ShowPlayerName)
             {
+                using var element = batch.Element(settings.Hud, "PlayerName", width, height);
                 float py = scorebarBottomY;
                 float px = isPortrait ? 24f * uiScale : 22f * uiScale;
                 float pNameSz = isPortrait ? 28f * uiScale : 22f * uiScale;
@@ -306,6 +318,7 @@ public sealed class HudRenderer
             // 3. Bottom-left: Combo with subtle bounce on increment
             if (settings.ShowCombo && state.Combo > 0)
             {
+                using var element = batch.Element(settings.Hud, "Combo", width, height);
                 float bounceMul = 1f;
                 double bounceAge = beatmapTimeMs - _comboBounceStartMs;
                 if (bounceAge >= 0.0 && bounceAge < 140.0)
@@ -315,8 +328,11 @@ public sealed class HudRenderer
                 float comboScale = (isPortrait ? 1.05f : 1.20f) * osuScale * bounceMul;
                 float comboX = isPortrait ? 24f * uiScale : 18f * osuScale;
                 float comboY = height - (isPortrait ? 46f * uiScale : 38f * uiScale);
-                skin.DrawScoreString(batch, skin.Data.Config.ComboPrefix, skin.Data.Config.ComboOverlap,
-                    comboStr, new Vector2(comboX, comboY), comboScale, hudWhite);
+                if (batch.Style is { Font: > 0 })
+                    text.DrawNumericString(batch, comboStr, new Vector2(comboX, comboY), 40 * comboScale, hudWhite, rightAlign: false, bold: true);
+                else
+                    skin.DrawScoreString(batch, skin.Data.Config.ComboPrefix, skin.Data.Config.ComboOverlap,
+                        comboStr, new Vector2(comboX, comboY), comboScale, hudWhite);
             }
 
             // 4. Bottom-center: Optional Strain Graph + Hit Error Meter
@@ -325,17 +341,20 @@ public sealed class HudRenderer
 
             if (settings.ShowStrainGraph && sim.StrainGraph.Length > 0)
             {
+                using var element = batch.Element(settings.Hud, "StrainGraph", width, height);
                 DrawStrainGraph(batch, sim.StrainGraph, songProgress, width, height, pfBottom, isPortrait, uiScale, hudAlpha);
             }
 
             if (settings.ShowHitError)
             {
+                using var element = batch.Element(settings.Hud, "HitError", width, height);
                 DrawHitErrorMeter(batch, text, diff, sim, beatmapTimeMs, clockRate, width, height, pfBottom, isPortrait, uiScale, hudAlpha);
             }
 
             // 5. Right side: Key Overlay (placed below playfield in 9:16 portrait so it doesn't cover notes)
             if (settings.ShowKeyOverlay)
             {
+                using var element = batch.Element(settings.Hud, "KeyOverlay", width, height);
                 if (!ReferenceEquals(_loadedReplay, replay))
                     LoadSession(replay, sim);
                 DrawKeyOverlay(batch, skin, text, beatmapTimeMs, width, height, pfBottom, isPortrait, uiScale, osuScale, hudAlpha);
@@ -352,6 +371,7 @@ public sealed class HudRenderer
 
             if (settings.ShowLivePp)
             {
+                using var element = batch.Element(settings.Hud, "LivePp", width, height);
                 string ppStr = string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0.0, _displayedPp):0} pp");
                 float ppFont = (isPortrait ? 38f : 30f) * uiScale;
                 float ppBoxW = MathF.Max(clusterMinW, (ppStr.Length * (isPortrait ? 22f : 18.5f) + 34f) * uiScale);
@@ -368,6 +388,7 @@ public sealed class HudRenderer
 
             if (settings.ShowHitCounters)
             {
+                using var element = batch.Element(settings.Hud, "HitCounters", width, height);
                 float pillsX = isPortrait ? (width - clusterMinW) * 0.5f : leftX;
                 DrawLiveHitCounters(batch, text, state, pillsX, clusterY, pillW, pillGap, isPortrait, uiScale, hudAlpha);
             }
@@ -375,6 +396,7 @@ public sealed class HudRenderer
             // 7. Bottom thin progress bar + time
             if (settings.ShowProgressBar)
             {
+                using var element = batch.Element(settings.Hud, "ProgressBar", width, height);
                 batch.DrawRect(new Vector2(0, height - 5f * uiScale), new Vector2(width, 5f * uiScale), new Vector4(0f, 0f, 0f, 0.5f * hudAlpha));
                 batch.DrawRect(new Vector2(0, height - 5f * uiScale), new Vector2(width * songProgress, 5f * uiScale), new Vector4(0.42f, 0.82f, 1f, 0.92f * hudAlpha));
 
@@ -865,6 +887,7 @@ public sealed class HudRenderer
 
         if (settings.ShowHpBar)
         {
+            using var element = batch.Element(settings.Hud, "HpBar", width, height);
             double shownHp = Math.Clamp(_displayedHp, 0.0, 1.0);
             float hpH = 6f * s;
             batch.DrawRect(new Vector2(cardX, cardY), new Vector2(cardW, hpH),
@@ -877,32 +900,34 @@ public sealed class HudRenderer
             batch.DrawRect(new Vector2(cardX, cardY), new Vector2(cardW * (float)shownHp, hpH), hpCol);
         }
 
-        float covSz = 84f * s;
-        float covX = cardX + 20f * s;
-        float covY = cardY + 22f * s;
-        if (bgTexture != null && bgTexture.Width > 0 && bgTexture.Height > 0)
+        using (batch.Element(settings.Hud, "PlayerName", width, height))
         {
-            float texAspect = (float)bgTexture.Width / bgTexture.Height;
-            float uvX0 = 0f, uvY0 = 0f, uvX1 = 1f, uvY1 = 1f;
-            if (texAspect > 1f)
+            float covSz = 84f * s;
+            float covX = cardX + 20f * s;
+            float covY = cardY + 22f * s;
+            if (bgTexture != null && bgTexture.Width > 0 && bgTexture.Height > 0)
             {
-                float uvW = 1f / texAspect;
-                uvX0 = (1f - uvW) * 0.5f;
-                uvX1 = 1f - uvX0;
+                float texAspect = (float)bgTexture.Width / bgTexture.Height;
+                float uvX0 = 0f, uvY0 = 0f, uvX1 = 1f, uvY1 = 1f;
+                if (texAspect > 1f)
+                {
+                    float uvW = 1f / texAspect;
+                    uvX0 = (1f - uvW) * 0.5f;
+                    uvX1 = 1f - uvX0;
+                }
+                else if (texAspect < 1f)
+                {
+                    float uvH = texAspect;
+                    uvY0 = (1f - uvH) * 0.5f;
+                    uvY1 = 1f - uvY0;
+                }
+                batch.DrawSubRect(bgTexture, new Vector2(covX, covY), new Vector2(covSz, covSz),
+                    new Vector2(uvX0, uvY0), new Vector2(uvX1, uvY1), new Vector4(1f, 1f, 1f, hudAlpha));
             }
-            else if (texAspect < 1f)
+            else
             {
-                float uvH = texAspect;
-                uvY0 = (1f - uvH) * 0.5f;
-                uvY1 = 1f - uvY0;
-            }
-            batch.DrawSubRect(bgTexture, new Vector2(covX, covY), new Vector2(covSz, covSz),
-                new Vector2(uvX0, uvY0), new Vector2(uvX1, uvY1), new Vector4(1f, 1f, 1f, hudAlpha));
-        }
-        else
-        {
-            batch.DrawRect(new Vector2(covX, covY), new Vector2(covSz, covSz),
-                new Vector4(0.11f, 0.15f, 0.24f, 0.92f * hudAlpha));
+                batch.DrawRect(new Vector2(covX, covY), new Vector2(covSz, covSz),
+                    new Vector4(0.11f, 0.15f, 0.24f, 0.92f * hudAlpha));
         }
         Vector4 covBorder = new(0.72f, 0.84f, 1f, 0.22f * hudAlpha);
         batch.DrawRect(new Vector2(covX, covY), new Vector2(covSz, 1.5f), covBorder);
@@ -925,6 +950,8 @@ public sealed class HudRenderer
         text.DrawText(batch, subMeta, new Vector2(metaX, covY + 60f * s), 21f * s,
             new Vector4(0.74f, 0.81f, 0.90f, 0.92f * hudAlpha));
 
+        }
+
         float tilePad = 20f * s;
         float tileGap = 14f * s;
         float tileW = (cardW - tilePad * 2f - tileGap * 2f) / 3f;
@@ -936,6 +963,7 @@ public sealed class HudRenderer
 
         for (int i = 0; i < 3; i++)
         {
+            using var tile = batch.Element(settings.Hud, i switch { 0 => "LivePp", 1 => "Accuracy", _ => "Combo" }, width, height);
             float tx = cardX + tilePad + i * (tileW + tileGap);
             batch.DrawRect(new Vector2(tx, tileY), new Vector2(tileW, tileH), tileBg);
             batch.DrawRect(new Vector2(tx, tileY), new Vector2(tileW, 1.5f), tileBorder);
@@ -950,6 +978,7 @@ public sealed class HudRenderer
 
         if (settings.ShowLivePp)
         {
+            using var element = batch.Element(settings.Hud, "LivePp", width, height);
             text.DrawText(batch, "PP", new Vector2(t1X + 20f * s, tileY + 24f * s), 18f * s, labelCol, bold: true);
             string ppStr = string.Create(CultureInfo.InvariantCulture, $"{Math.Max(0.0, _displayedPp):0} pp");
             text.DrawNumericString(batch, ppStr, new Vector2(t1X + 20f * s, tileY + 66f * s), 40f * s,
@@ -958,6 +987,7 @@ public sealed class HudRenderer
 
         if (settings.ShowAccuracy)
         {
+            using var element = batch.Element(settings.Hud, "Accuracy", width, height);
             text.DrawText(batch, "ACC", new Vector2(t2X + 20f * s, tileY + 24f * s), 18f * s, labelCol, bold: true);
             string accStr = string.Create(CultureInfo.InvariantCulture, $"{state.Accuracy:0.00}%");
             text.DrawNumericString(batch, accStr, new Vector2(t2X + 20f * s, tileY + 66f * s), 40f * s,
@@ -966,6 +996,7 @@ public sealed class HudRenderer
 
         if (settings.ShowCombo)
         {
+            using var element = batch.Element(settings.Hud, "Combo", width, height);
             text.DrawText(batch, "COMBO", new Vector2(t3X + 20f * s, tileY + 24f * s), 18f * s, labelCol, bold: true);
             string comboStr = string.Create(CultureInfo.InvariantCulture, $"{state.Combo}x");
             text.DrawNumericString(batch, comboStr, new Vector2(t3X + 20f * s, tileY + 66f * s), 40f * s,
@@ -974,6 +1005,7 @@ public sealed class HudRenderer
 
         if (settings.ShowProgressBar)
         {
+            using var element = batch.Element(settings.Hud, "ProgressBar", width, height);
             float barH = 6f * s;
             float barY = bandBottom - barH;
             batch.DrawRect(new Vector2(0f, barY), new Vector2(width, barH),
@@ -986,6 +1018,7 @@ public sealed class HudRenderer
 
         if (settings.ShowKeyOverlay)
         {
+            using var element = batch.Element(settings.Hud, "KeyOverlay", width, height);
             float keyCy = nextY + 34f * s;
             DrawKeyOverlay(batch, skin, text, beatmapTimeMs, width, height, pfBottom,
                 true, uiScale, osuScale, hudAlpha,
@@ -995,6 +1028,7 @@ public sealed class HudRenderer
 
         if (settings.ShowHitCounters)
         {
+            using var element = batch.Element(settings.Hud, "HitCounters", width, height);
             float pillW = 148f * s;
             float pillH = 40f * s;
             float pillGap = 14f * s;
@@ -1013,6 +1047,7 @@ public sealed class HudRenderer
 
         if (settings.ShowHitError)
         {
+            using var element = batch.Element(settings.Hud, "HitError", width, height);
             string timeSuffix = $"{FormatTime(elapsedSec)} / {FormatTime(totalSec)}";
             DrawHitErrorMeter(batch, text, diff, sim, beatmapTimeMs, clockRate, width, height,
                 pfBottom, true, uiScale, hudAlpha,

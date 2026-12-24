@@ -9,6 +9,7 @@ public sealed class SkinResources : IDisposable
     public SkinData Data { get; }
     private readonly Dictionary<string, GlTexture[]> _textures = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<GlTexture> _scratchGlyphs = new(32);
+    private readonly Dictionary<(string Prefix, char Glyph), GlTexture?> _glyphCache = new();
 
     public SkinResources(GL gl, SkinData data)
     {
@@ -118,6 +119,7 @@ public sealed class SkinResources : IDisposable
 
     private GlTexture? ResolveGlyph(string prefix, char ch)
     {
+        if (_glyphCache.TryGetValue((prefix, ch), out var glyph)) return glyph;
         string suffix = ch switch
         {
             '.' => "dot",
@@ -126,7 +128,7 @@ public sealed class SkinResources : IDisposable
             ',' => "comma",
             _ => ch.ToString()
         };
-        return Get($"{prefix}-{suffix}")
+        return _glyphCache[(prefix, ch)] = Get($"{prefix}-{suffix}")
             ?? Get($"{Data.Config.ScorePrefix}-{suffix}")
             ?? Get($"default-{suffix}")
             ?? Get($"score-{suffix}");
@@ -138,5 +140,6 @@ public sealed class SkinResources : IDisposable
             foreach (var tex in arr)
                 tex.Dispose();
         _textures.Clear();
+        _glyphCache.Clear();
     }
 }

@@ -105,6 +105,14 @@ flowchart TD
 
 ---
 
+## Editing and session reuse
+
+The launcher snapshots settings and cuts when adding a queue item. It can reuse the most recent prepared map, simulation, skin and mixed audio when the source paths, asset timestamps and mix settings still match. The editor works on a separate settings snapshot until Apply.
+
+`ClipTimeline` holds the in/out points in real seconds. `ShortsFinder` ranks candidates from object spacing and simulation events. The selected ranges are sorted and merged before `EditTimeline` maps each output frame or PCM sample to a source time and gain. Preview and export share that mapping. The video gain is applied after motion blur, before conversion to NV12.
+
+`StudioPanel` uses the drawn sprite bounds for mouse selection. `HudLayout` stores separate portrait and landscape styles with normalized offsets. Transient screen bounds are excluded from presets and queue snapshots.
+
 ## Export Pipeline (MSAA FBO -> Triple-Buffered PBO -> FFmpeg)
 
 To maximize GPU throughput without stalling the OpenGL pipeline on `glReadPixels`, `VideoExporter` uses a 3-slot Pixel Buffer Object (`GL_PIXEL_PACK_BUFFER`) ring:
@@ -113,13 +121,18 @@ To maximize GPU throughput without stalling the OpenGL pipeline on `glReadPixels
 flowchart LR
     A["Step Beatmap Clock<br/>t += (1000 / FPS) * clockRate"] --> B["PlayfieldScene.Draw()<br/>4x MSAA GlFramebuffer"]
     B --> C["glBlitFramebuffer<br/>Resolve to Single-Sample FBO"]
-    C --> D["glReadPixels -> PBO[i % 3]<br/>Async GPU->CPU DMA"]
-    D --> E["Map PBO[(i - 2) % 3]<br/>Read Completed RGBA Frame"]
-    E --> F["Pipe Raw RGBA to FFmpeg stdin<br/>vflip + NVENC / libx264 + Temp WAV -> AAC"]
+    C --> V["Convert and flip to BT.709 NV12 on GPU"]
+    V --> D["glGetTexImage -> PBO[i % 3]"]
+    D --> E["glGetBufferSubData from PBO[(i - 2) % 3]<br/>Copy into reusable pipe buffer"]
+    E --> F["Pipe NV12 to FFmpeg stdin<br/>Video encoder + Temp WAV -> AAC"]
     F --> G["Output .mp4"]
 ```
 
-1. **Audio Pre-Mix:** `MixedAudio` is written once to a temporary 16-bit PCM WAV file before the render loop begins.
-2. **Codec Selection:** `AutoNvenc` probes `h264_nvenc` via a fast null FFmpeg invocation and automatically falls back to `libx264` if NVENC is unavailable.
-3. **Chunked Frame Stepping:** `LauncherApp` calls `VideoExporter.StepBatch(...)` for ~25 ms slices per UI tick so the ImGui progress modal (FPS, ETA, progress bar, cancel button) remains responsive while rendering at >1,500 FPS on modern GPUs.
+1. **Audio Pre-Mix.** The app writes the selected range from `MixedAudio` to a temporary 16-bit PCM WAV before rendering. Full replay exports write the entire mix.
+2. **Codec Selection:** `AutoNvenc` probes `h264_nvenc` via a fast null FFmpeg invocation and falls back to `libx264` if NVENC is unavailable. The explicit `Av1Nvenc` option probes `av1_nvenc`.
+3. **Chunked Frame Stepping:** `LauncherApp` calls `VideoExporter.StepBatch(...)` for ~25 ms slices per UI tick so the ImGui progress modal (FPS, ETA, progress bar, cancel button) remains responsive.
 4. **Final Flush:** When the final frame is queued, the remaining in-flight PBOs are drained, `ffmpeg` stdin is closed cleanly, and the temporary WAV file is deleted on disposal.
+
+## Renderer benchmark
+
+Run `dotnet run -c Release --project tools/RenderBench -- "<osu! folder>" "<beatmap MD5 prefix>" before.json 5` with a local replay and FFmpeg available. To compare a later build, use `after.json 5 before.json` for the final arguments. Use the same input, GPU and encoder. The harness uses silent PCM and measures scene drawing separately from MP4 export. It also checks sampled frame hashes against the reference report.

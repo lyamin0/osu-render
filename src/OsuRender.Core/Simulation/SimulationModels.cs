@@ -66,6 +66,7 @@ public enum RankGrade
 
 public sealed class SimulationResult
 {
+    public bool EndedEarly { get; internal set; }
     public List<JudgementEvent> Events { get; } = new();
     public List<ShakeEvent> Shakes { get; } = new();
     public List<TimelineSample> Timeline { get; } = new();

@@ -81,7 +81,8 @@ public class ExportTests
                     codec1080 = exp1.CodecUsed;
                 }
 
-                using (var exp2 = new VideoExporter(gl, scene, audio, 1280, 720, 120, VideoCodecType.AutoNvenc, 20, out720, maxDurationRealSec: 15.0))
+                using (var exp2 = new VideoExporter(gl, scene, audio, 1280, 720, 120, VideoCodecType.AutoNvenc, 20, out720,
+                           maxDurationRealSec: 15.0, startOffsetRealSec: 0.125))
                 {
                     exp2.RunToCompletion();
                     Assert.True(string.IsNullOrEmpty(exp2.ErrorMessage), exp2.ErrorMessage + "\n" + exp2.FfmpegLog);
@@ -150,6 +151,8 @@ public class ExportTests
         Assert.Equal(expH, video.Value.GetProperty("height").GetInt32());
         Assert.Equal(expRate, video.Value.GetProperty("r_frame_rate").GetString());
         Assert.Equal("aac", audio!.Value.GetProperty("codec_name").GetString());
+        double audioSec = double.Parse(audio.Value.GetProperty("duration").GetString()!, CultureInfo.InvariantCulture);
+        Assert.InRange(Math.Abs(audioSec - expDurationSec), 0.0, 0.025);
 
         double duration = double.Parse(doc.RootElement.GetProperty("format").GetProperty("duration").GetString()!, CultureInfo.InvariantCulture);
         _output.WriteLine($"ffprobe {Path.GetFileName(file)}: {expW}x{expH} {expRate}, AAC, duration={duration:0.00}s");

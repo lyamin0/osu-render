@@ -539,7 +539,9 @@ public static class Program
                     gl, scene, audio,
                     settings.VideoWidth, settings.VideoHeight, settings.Fps,
                     settings.Codec, settings.Quality, outPath,
-                    motionBlurSamples: settings.MotionBlurSamples);
+                    motionBlurSamples: settings.MotionBlurSamples, nvencPreset: settings.NvencPreset,
+                    edit: settings.FadeEdges ? new EditTimeline(audio.DurationRealMs / 1000,
+                        [new Cut(0, audio.DurationRealMs / 1000)], true) : null);
                 exporter.RunToCompletion();
                 if (!string.IsNullOrEmpty(exporter.ErrorMessage))
                 {
